@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=ZenLite Browser
+GenericName=Ultra-Lightweight Web Browser
+Comment=极致省内存的 Zen / Chrome 风格原生浏览器 (C++20 + GTK4 + WebKitGTK 6.0)
+Exec=zenlite %U
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true

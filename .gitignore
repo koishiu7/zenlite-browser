@@ -1,0 +1,10 @@
+# Compiled binaries & object files
+zenlite
+*.o
+build/
+cmake-build-*/
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
