@@ -91,6 +91,7 @@ ShellWindow::ShellWindow(HINSTANCE hinst,
       adblock_(storage_.config_dir()),
       engine_(storage_.data_dir()) {
     config_ = storage_.load_config();
+    adblock_.set_enabled(config_.adblock_enabled);
     bookmarks_ = storage_.load_bookmarks();
     history_ = storage_.load_history();
     workspaces_ = {
@@ -584,9 +585,11 @@ void ShellWindow::wake_tab(TabHost* tab, bool make_visible, bool for_split_right
     }
 
     int tid = tab->id;
+    auto alive = alive_;
     engine_.ensure_initialized(
         config_.memory_profile,
-        [this, tid, make_visible, for_split_right, bounds](HRESULT hr, ICoreWebView2Environment* env) {
+        [this, alive, tid, make_visible, for_split_right, bounds](HRESULT hr, ICoreWebView2Environment* env) {
+            if (!alive->load()) return;
             if (FAILED(hr) || !env) {
                 show_toast("无法启动 WebView2（请确认已安装 Evergreen WebView2 Runtime）");
                 return;
@@ -791,10 +794,11 @@ void ShellWindow::switch_workspace(int workspace_id) {
 
     if (config_.workspace_auto_sleep) {
         int frozen = 0;
+        auto alive = alive_;
         for (auto& t : tabs_) {
             if (!t->pinned && t->workspace_id == prev_ws && t->id != active_tab_id_ &&
                 t->state == TabLifecycleState::Active) {
-                if (t->freeze([this]() { invalidate(); })) frozen++;
+                if (t->freeze([this, alive]() { if (alive->load()) invalidate(); })) frozen++;
             }
         }
         if (frozen > 0) {
@@ -1069,10 +1073,7 @@ void ShellWindow::trigger_memory_sample() {
     auto alive = alive_;
     HWND target_hwnd = hwnd_;
     engine_.query_processes([this, alive, target_hwnd](WebViewProcessSnapshot proc_snap) {
-        if (!alive->load()) {
-            mem_sampling_.store(false);
-            return;
-        }
+        if (!alive->load()) return;
         std::thread([this, alive, target_hwnd, ps = std::move(proc_snap)]() mutable {
             if (!alive->load()) return;
             auto* res = new MemSampleResult();
@@ -1147,10 +1148,11 @@ void ShellWindow::apply_policy_decision(const PolicyDecision& decision, const Wi
     bool stop_eng = false;
     bool trim_host = false;
 
+    auto alive = alive_;
     for (const auto& act : decision.actions) {
         switch (act.kind) {
             case PolicyActionKind::FreezeTab:
-                if (TabHost* t = find_tab(act.tab_id); t && t->freeze([this]() { invalidate(); })) frozen++;
+                if (TabHost* t = find_tab(act.tab_id); t && t->freeze([this, alive]() { if (alive->load()) invalidate(); })) frozen++;
                 break;
             case PolicyActionKind::SetLowMemoryTarget:
                 if (TabHost* t = find_tab(act.tab_id)) t->set_low_memory_target(true);
@@ -1227,7 +1229,8 @@ void ShellWindow::show_tab_context_menu(int tab_id, POINT screen_pt) {
         if (t->id == split_tab_id_) close_split_view();
         else toggle_split_view(tab_id);
     } else if (cmd == kCmdTabFreeze) {
-        if (t->freeze([this]() { invalidate(); })) show_toast("标签已冻结（切回瞬时恢复）");
+        auto alive = alive_;
+        if (t->freeze([this, alive]() { if (alive->load()) invalidate(); })) show_toast("标签已冻结（切回瞬时恢复）");
     } else if (cmd == kCmdTabDiscard) {
         if (t->discard()) {
             MemorySamplerWin::trim_host_working_set();
@@ -1343,6 +1346,7 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
         case kCmdToggleAdblock:
             config_.adblock_enabled = !config_.adblock_enabled;
             storage_.save_config(config_);
+            adblock_.set_enabled(config_.adblock_enabled);
             for (auto& t : tabs_) t->set_tracking_prevention(config_.adblock_enabled);
             show_toast(config_.adblock_enabled ? "已开启严格追踪防护与广告拦截" : "已暂停广告拦截");
             break;
@@ -1512,6 +1516,7 @@ void ShellWindow::handle_left_click(float dip_x, float dip_y) {
         case HitRegionKind::BtnShield:
             config_.adblock_enabled = !config_.adblock_enabled;
             storage_.save_config(config_);
+            adblock_.set_enabled(config_.adblock_enabled);
             for (auto& t : tabs_) t->set_tracking_prevention(config_.adblock_enabled);
             show_toast(config_.adblock_enabled ? "已开启广告与追踪器拦截" : "已暂停广告拦截");
             invalidate();

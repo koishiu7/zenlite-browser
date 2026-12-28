@@ -606,6 +606,101 @@ button.zen-icon-btn.pwd-has-creds {
     color: )CSS" + accent + R"CSS(;
     background-color: )CSS" + accent_soft + R"CSS(;
 }
+
+/* Split View & Quick Switcher (v0.4.x Zen parity) */
+.zen-tab-item.split-tab {
+    background-color: )CSS" + accent_glow + R"CSS(;
+    border-color: )CSS" + accent_border + R"CSS(;
+}
+
+paned.zen-split-paned > separator {
+    min-width: 5px;
+    background-color: )CSS" + shell_bg + R"CSS(;
+    border-left: 1px solid )CSS" + border_subtle + R"CSS(;
+    border-right: 1px solid )CSS" + border_subtle + R"CSS(;
+}
+
+paned.zen-split-paned > separator:hover {
+    background-color: )CSS" + accent_soft + R"CSS(;
+}
+
+button.zen-quick-pill {
+    background-color: )CSS" + surface + R"CSS(;
+    border: 1px solid )CSS" + border_subtle + R"CSS(;
+    border-radius: 8px;
+    min-height: 33px;
+    padding: 4px 8px;
+    margin-top: 4px;
+    color: )CSS" + text_muted + R"CSS(;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+button.zen-quick-pill:hover {
+    background-color: )CSS" + accent_soft + R"CSS(;
+    border-color: )CSS" + accent_border + R"CSS(;
+    color: )CSS" + accent + R"CSS(;
+}
+
+.zen-quick-card {
+    background-color: )CSS" + popover_bg + R"CSS(;
+    border: 1px solid )CSS" + accent_border + R"CSS(;
+    border-radius: 16px;
+    padding: 12px 14px;
+    margin-top: 42px;
+    box-shadow: 0 16px 42px rgba(0, 0, 0, 0.48);
+}
+
+.zen-quick-entry {
+    background-color: )CSS" + omnibox_bg + R"CSS(;
+    border: 1px solid )CSS" + border_subtle + R"CSS(;
+    border-radius: 10px;
+    color: )CSS" + text_primary + R"CSS(;
+    font-size: 14px;
+    padding: 6px 10px;
+    min-height: 34px;
+}
+
+.zen-quick-entry:focus {
+    border-color: )CSS" + accent_border + R"CSS(;
+    box-shadow: 0 0 0 2px )CSS" + accent_soft + R"CSS(;
+}
+
+button.zen-quick-row {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    padding: 6px 10px;
+}
+
+button.zen-quick-row:hover {
+    background-color: )CSS" + surface + R"CSS(;
+}
+
+button.zen-quick-row.selected {
+    background-color: )CSS" + accent_soft + R"CSS(;
+    border-color: )CSS" + accent_border + R"CSS(;
+}
+
+.zen-quick-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: )CSS" + text_primary + R"CSS(;
+}
+
+.zen-quick-sub {
+    font-size: 11px;
+    color: )CSS" + text_muted + R"CSS(;
+}
+
+.zen-quick-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: )CSS" + accent + R"CSS(;
+    background-color: )CSS" + accent_soft + R"CSS(;
+    border-radius: 999px;
+    padding: 2px 8px;
+}
 )CSS";
 
     return css;

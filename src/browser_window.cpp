@@ -15,6 +15,7 @@
 #include <functional>
 #include <openssl/crypto.h>
 #include <sstream>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -109,7 +110,7 @@ void BrowserWindow::present() {
 }
 
 void BrowserWindow::open_url_in_new_tab(const std::string& url, bool switch_to) {
-    create_tab(resolve_input_to_url(url), switch_to, false, active_workspace_id_);
+    create_tab(zenlite::resolve_input_to_url(url, config_.search_engine), switch_to, false, active_workspace_id_);
 }
 
 void BrowserWindow::ensure_webkit_initialized() {
@@ -400,7 +401,7 @@ void BrowserWindow::build_native_newtab_view() {
     gtk_widget_add_css_class(ntp_clock_label_, "zen-ntp-clock");
     gtk_box_append(GTK_BOX(center), ntp_clock_label_);
 
-    GtkWidget* sub = gtk_label_new("ZenLite · 原生零 WebKit 新标签页 · 加密密码保险库");
+    GtkWidget* sub = gtk_label_new("ZenLite · 零 WebKit 新标签页 · Ctrl+K 极速切换 · Ctrl+Alt+S 分屏双开");
     gtk_widget_add_css_class(sub, "zen-ntp-sub");
     gtk_box_append(GTK_BOX(center), sub);
 
@@ -525,10 +526,15 @@ void BrowserWindow::build_password_prompt_card() {
         std::string user = u ? u : "";
         std::string pass = p ? p : "";
         if (!self->pending_pwd_.origin.empty() && !pass.empty()) {
-            self->vault_.save_or_update(self->pending_pwd_.origin, user, pass);
-            self->show_toast(self->pending_pwd_.is_update ? "🔑 密码已加密更新" : "🔑 密码已 AES-256 加密保存");
-            self->sync_toolbar_to_active_tab();
+            bool ok = self->vault_.save_or_update(self->pending_pwd_.origin, user, pass);
+            if (ok) {
+                self->show_toast(self->pending_pwd_.is_update ? "🔑 密码已加密更新" : "🔑 密码已 AES-256 加密保存");
+                self->sync_toolbar_to_active_tab();
+            } else {
+                self->show_toast("❌ 密码写入失败，请检查磁盘空间或权限");
+            }
         }
+        if (!pass.empty()) OPENSSL_cleanse(pass.data(), pass.size());
         self->hide_password_prompt();
     }), this);
 
@@ -538,8 +544,11 @@ void BrowserWindow::build_password_prompt_card() {
 
     g_signal_connect_swapped(btn_never, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
         if (!self->pending_pwd_.origin.empty()) {
-            self->vault_.add_never_save(self->pending_pwd_.origin);
-            self->show_toast("已将该站点加入「永不保存」名单");
+            if (self->vault_.add_never_save(self->pending_pwd_.origin)) {
+                self->show_toast("已将该站点加入「永不保存」名单");
+            } else {
+                self->show_toast("❌ 写入「永不保存」名单失败");
+            }
         }
         self->hide_password_prompt();
     }), this);
@@ -555,6 +564,145 @@ void BrowserWindow::build_password_prompt_card() {
     gtk_box_append(GTK_BOX(pwd_prompt_card_), actions);
 
     gtk_overlay_add_overlay(GTK_OVERLAY(viewport_overlay_), pwd_prompt_card_);
+}
+
+void BrowserWindow::setup_url_entry_ux(GtkWidget* entry) {
+    // 1. 1-click Clear (×) trailing icon button (shown whenever text is non-empty)
+    auto sync_clear_icon = +[](GtkEditable* ed, gpointer) {
+        const char* txt = gtk_editable_get_text(ed);
+        bool non_empty = (txt && txt[0] != '\0');
+        gtk_entry_set_icon_from_icon_name(
+            GTK_ENTRY(ed), GTK_ENTRY_ICON_SECONDARY,
+            non_empty ? "edit-clear-symbolic" : nullptr);
+        gtk_entry_set_icon_tooltip_text(
+            GTK_ENTRY(ed), GTK_ENTRY_ICON_SECONDARY,
+            non_empty ? "一键清空网址 (Ctrl+Backspace)" : nullptr);
+    };
+    g_signal_connect(entry, "changed", G_CALLBACK(sync_clear_icon), nullptr);
+
+    g_signal_connect(entry, "icon-release", G_CALLBACK(+[](GtkEntry* e, GtkEntryIconPosition pos, gpointer ud) {
+        if (pos != GTK_ENTRY_ICON_SECONDARY) return;
+        auto* self = static_cast<BrowserWindow*>(ud);
+        if (self->suggest_popover_) gtk_popover_popdown(GTK_POPOVER(self->suggest_popover_));
+        gtk_editable_set_text(GTK_EDITABLE(e), "");
+        gtk_widget_grab_focus(GTK_WIDGET(e));
+    }), this);
+
+    // 2. Ctrl+Backspace / Ctrl+Delete immediately clears the entire URL bar
+    GtkEventController* key_ctrl = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);
+    g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey* ctrl, guint keyval, guint,
+                                                             GdkModifierType state, gpointer ud) -> gboolean {
+        bool has_ctrl = (state & GDK_CONTROL_MASK) != 0;
+        if (has_ctrl && (keyval == GDK_KEY_BackSpace || keyval == GDK_KEY_Delete)) {
+            auto* self = static_cast<BrowserWindow*>(ud);
+            GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(ctrl));
+            if (self->suggest_popover_) gtk_popover_popdown(GTK_POPOVER(self->suggest_popover_));
+            gtk_editable_set_text(GTK_EDITABLE(w), "");
+            return TRUE;
+        }
+        return FALSE;
+    }), this);
+    gtk_widget_add_controller(entry, key_ctrl);
+
+    // 3. Single-click select-all when focusing an unfocused URL bar (Chrome / Zen style)
+    auto* select_pending = new bool(false);
+    g_object_set_data_full(G_OBJECT(entry), "zen-select-pending", select_pending,
+                           +[](gpointer p) { delete static_cast<bool*>(p); });
+
+    GtkGesture* click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+    g_signal_connect(click, "pressed", G_CALLBACK(+[](GtkGestureClick* g, int n_press, double, double, gpointer) {
+        GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+        auto* pending = static_cast<bool*>(g_object_get_data(G_OBJECT(w), "zen-select-pending"));
+        if (!pending) return;
+        *pending = (n_press == 1 && !gtk_widget_has_focus(w));
+    }), nullptr);
+    auto on_release = +[](GtkGestureClick* g, int, double, double, gpointer) {
+        GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+        auto* pending = static_cast<bool*>(g_object_get_data(G_OBJECT(w), "zen-select-pending"));
+        if (!pending || !*pending) return;
+        *pending = false;
+        int start = 0;
+        int end = 0;
+        if (!gtk_editable_get_selection_bounds(GTK_EDITABLE(w), &start, &end) || start == end) {
+            g_object_ref(w);
+            g_idle_add(+[](gpointer data) -> gboolean {
+                GtkWidget* ew = GTK_WIDGET(data);
+                if (gtk_widget_has_focus(ew)) {
+                    int s = 0;
+                    int e = 0;
+                    if (!gtk_editable_get_selection_bounds(GTK_EDITABLE(ew), &s, &e) || s == e) {
+                        gtk_editable_select_region(GTK_EDITABLE(ew), 0, -1);
+                    }
+                }
+                g_object_unref(ew);
+                return G_SOURCE_REMOVE;
+            }, w);
+        }
+    };
+    g_signal_connect(click, "released", G_CALLBACK(on_release), nullptr);
+    gtk_widget_add_controller(entry, GTK_EVENT_CONTROLLER(click));
+}
+
+void BrowserWindow::build_quick_switcher_card() {
+    quick_card_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(quick_card_, "zen-quick-card");
+    gtk_widget_set_halign(quick_card_, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(quick_card_, GTK_ALIGN_START);
+    gtk_widget_set_size_request(quick_card_, 540, -1);
+    gtk_widget_set_visible(quick_card_, FALSE);
+
+    quick_entry_ = gtk_entry_new();
+    gtk_widget_add_css_class(quick_entry_, "zen-quick-entry");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(quick_entry_),
+                                   "快速切换标签 / 书签 / 历史（Shift+Enter 分屏打开 · Esc 关闭）");
+
+    g_signal_connect(quick_entry_, "changed", G_CALLBACK(+[](GtkEditable* ed, gpointer ud) {
+        const char* txt = gtk_editable_get_text(ed);
+        static_cast<BrowserWindow*>(ud)->refresh_quick_switcher_results(txt ? txt : "");
+    }), this);
+
+    GtkEventController* qkey = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(qkey, GTK_PHASE_CAPTURE);
+    g_signal_connect(qkey, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey*, guint keyval, guint,
+                                                         GdkModifierType state, gpointer ud) -> gboolean {
+        auto* self = static_cast<BrowserWindow*>(ud);
+        bool shift = (state & GDK_SHIFT_MASK) != 0;
+        bool ctrl = (state & GDK_CONTROL_MASK) != 0;
+        if (keyval == GDK_KEY_Escape) {
+            self->toggle_quick_switcher(false);
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Down || (ctrl && (keyval == GDK_KEY_n || keyval == GDK_KEY_j))) {
+            if (!self->quick_items_.empty()) {
+                self->quick_selected_ = (self->quick_selected_ + 1) % static_cast<int>(self->quick_items_.size());
+                self->render_quick_switcher_rows();
+            }
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Up || (ctrl && (keyval == GDK_KEY_p || keyval == GDK_KEY_k))) {
+            if (!self->quick_items_.empty()) {
+                int n = static_cast<int>(self->quick_items_.size());
+                self->quick_selected_ = (self->quick_selected_ - 1 + n) % n;
+                self->render_quick_switcher_rows();
+            }
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
+            self->execute_quick_switcher(self->quick_selected_, shift);
+            return TRUE;
+        }
+        return FALSE;
+    }), this);
+    gtk_widget_add_controller(quick_entry_, qkey);
+
+    quick_list_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    gtk_box_append(GTK_BOX(quick_card_), quick_entry_);
+    gtk_box_append(GTK_BOX(quick_card_), quick_list_box_);
+
+    gtk_overlay_add_overlay(GTK_OVERLAY(viewport_overlay_), quick_card_);
 }
 
 void BrowserWindow::build_ui() {
@@ -612,6 +760,7 @@ void BrowserWindow::build_ui() {
     gtk_widget_add_css_class(url_entry_top_, "zen-omnibox-entry");
     gtk_widget_set_hexpand(url_entry_top_, TRUE);
     gtk_entry_set_placeholder_text(GTK_ENTRY(url_entry_top_), "输入网址或搜索内容...");
+    setup_url_entry_ux(url_entry_top_);
 
     btn_bookmark_top_ = make_icon_btn("non-starred-symbolic", "收藏当前页 (Ctrl+D)");
 
@@ -643,6 +792,11 @@ void BrowserWindow::build_ui() {
     gtk_widget_set_tooltip_text(btn_ram_pill_top_, "点击深度清理内存 & 休眠后台标签 (Ctrl+Shift+S)");
     g_signal_connect_swapped(btn_ram_pill_top_, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
         self->deep_purge_memory();
+    }), this);
+
+    btn_split_top_ = make_icon_btn("view-dual-symbolic", "分屏双开视图 (Ctrl+Alt+S)");
+    g_signal_connect_swapped(btn_split_top_, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
+        self->toggle_split_view();
     }), this);
 
     btn_passwords_top_ = make_icon_btn("dialog-password-symbolic", "🔑 密码管理器与自动填充 (AES-256-GCM 加密)");
@@ -684,6 +838,7 @@ void BrowserWindow::build_ui() {
     gtk_box_append(GTK_BOX(top_bar_), btn_reload_top_);
     gtk_box_append(GTK_BOX(top_bar_), omni_wrap);
     gtk_box_append(GTK_BOX(top_bar_), btn_ram_pill_top_);
+    gtk_box_append(GTK_BOX(top_bar_), btn_split_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_passwords_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_shield_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_eco_top_);
@@ -721,12 +876,14 @@ void BrowserWindow::build_ui() {
         btn_reload_zen_ = make_icon_btn("view-refresh-symbolic", "刷新");
         GtkWidget* spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
         gtk_widget_set_hexpand(spacer, TRUE);
+        btn_split_zen_ = make_icon_btn("view-dual-symbolic", "分屏双开 (Ctrl+Alt+S)");
         btn_passwords_zen_ = make_icon_btn("dialog-password-symbolic", "密码管理器");
         btn_settings_zen_ = make_icon_btn("open-menu-symbolic", "设置与内存策略");
 
         g_signal_connect_swapped(btn_back_zen_, "clicked", G_CALLBACK(+[](BrowserWindow* self) { self->go_back(); }), this);
         g_signal_connect_swapped(btn_fwd_zen_, "clicked", G_CALLBACK(+[](BrowserWindow* self) { self->go_forward(); }), this);
         g_signal_connect_swapped(btn_reload_zen_, "clicked", G_CALLBACK(+[](BrowserWindow* self) { self->reload_or_stop(); }), this);
+        g_signal_connect_swapped(btn_split_zen_, "clicked", G_CALLBACK(+[](BrowserWindow* self) { self->toggle_split_view(); }), this);
         g_signal_connect(btn_passwords_zen_, "clicked", G_CALLBACK(+[](GtkButton* btn, gpointer ud) {
             static_cast<BrowserWindow*>(ud)->show_password_manager_popover(GTK_WIDGET(btn));
         }), this);
@@ -738,6 +895,7 @@ void BrowserWindow::build_ui() {
         gtk_box_append(GTK_BOX(nav_row), btn_fwd_zen_);
         gtk_box_append(GTK_BOX(nav_row), btn_reload_zen_);
         gtk_box_append(GTK_BOX(nav_row), spacer);
+        gtk_box_append(GTK_BOX(nav_row), btn_split_zen_);
         gtk_box_append(GTK_BOX(nav_row), btn_passwords_zen_);
         gtk_box_append(GTK_BOX(nav_row), btn_settings_zen_);
 
@@ -748,6 +906,7 @@ void BrowserWindow::build_ui() {
         gtk_widget_add_css_class(url_entry_zen_, "zen-omnibox-entry");
         gtk_widget_set_hexpand(url_entry_zen_, TRUE);
         gtk_entry_set_placeholder_text(GTK_ENTRY(url_entry_zen_), "搜索或输入网址...");
+        setup_url_entry_ux(url_entry_zen_);
         g_signal_connect(url_entry_zen_, "activate", G_CALLBACK(+[](GtkEntry* entry, gpointer ud) {
             auto* self = static_cast<BrowserWindow*>(ud);
             if (self->suggest_popover_) gtk_popover_popdown(GTK_POPOVER(self->suggest_popover_));
@@ -792,12 +951,24 @@ void BrowserWindow::build_ui() {
     tabs_list_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_box_append(GTK_BOX(tabs_inner), tabs_list_box_);
 
+    GtkWidget* new_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
     GtkWidget* btn_new_tab = gtk_button_new_with_label("+  新建标签页");
     gtk_widget_add_css_class(btn_new_tab, "zen-newtab-btn");
+    gtk_widget_set_hexpand(btn_new_tab, TRUE);
     g_signal_connect_swapped(btn_new_tab, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
         self->create_tab(kNewTabUrl, true, false, self->active_workspace_id_);
     }), this);
-    gtk_box_append(GTK_BOX(tabs_inner), btn_new_tab);
+
+    GtkWidget* btn_quick = gtk_button_new_with_label("Ctrl+K");
+    gtk_widget_add_css_class(btn_quick, "zen-quick-pill");
+    gtk_widget_set_tooltip_text(btn_quick, "快速切换标签 / 书签 / 历史 (Ctrl+K)");
+    g_signal_connect_swapped(btn_quick, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
+        self->toggle_quick_switcher(!gtk_widget_get_visible(self->quick_card_));
+    }), this);
+
+    gtk_box_append(GTK_BOX(new_row), btn_new_tab);
+    gtk_box_append(GTK_BOX(new_row), btn_quick);
+    gtk_box_append(GTK_BOX(tabs_inner), new_row);
 
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(tabs_scroll), tabs_inner);
     gtk_box_append(GTK_BOX(sidebar_box_), tabs_scroll);
@@ -852,11 +1023,29 @@ void BrowserWindow::build_ui() {
     gtk_widget_set_hexpand(viewport_frame_, TRUE);
     gtk_widget_set_vexpand(viewport_frame_, TRUE);
 
+    split_paned_ = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_add_css_class(split_paned_, "zen-split-paned");
+    gtk_widget_set_hexpand(split_paned_, TRUE);
+    gtk_widget_set_vexpand(split_paned_, TRUE);
+
     web_stack_ = gtk_stack_new();
     gtk_stack_set_transition_type(GTK_STACK(web_stack_), GTK_STACK_TRANSITION_TYPE_NONE);
     gtk_widget_set_hexpand(web_stack_, TRUE);
     gtk_widget_set_vexpand(web_stack_, TRUE);
-    gtk_box_append(GTK_BOX(viewport_frame_), web_stack_);
+
+    split_right_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_hexpand(split_right_box_, TRUE);
+    gtk_widget_set_vexpand(split_right_box_, TRUE);
+    gtk_widget_set_visible(split_right_box_, FALSE);
+
+    gtk_paned_set_start_child(GTK_PANED(split_paned_), web_stack_);
+    gtk_paned_set_resize_start_child(GTK_PANED(split_paned_), TRUE);
+    gtk_paned_set_shrink_start_child(GTK_PANED(split_paned_), FALSE);
+    gtk_paned_set_end_child(GTK_PANED(split_paned_), split_right_box_);
+    gtk_paned_set_resize_end_child(GTK_PANED(split_paned_), TRUE);
+    gtk_paned_set_shrink_end_child(GTK_PANED(split_paned_), FALSE);
+
+    gtk_box_append(GTK_BOX(viewport_frame_), split_paned_);
 
     // Build zero-WebKit Native GTK4 New Tab Page inside web_stack_
     build_native_newtab_view();
@@ -926,6 +1115,9 @@ void BrowserWindow::build_ui() {
     // Floating Save/Update Password Card
     build_password_prompt_card();
 
+    // Floating Quick Switcher Command Palette (Ctrl+K)
+    build_quick_switcher_card();
+
     // Floating Toast
     toast_label_ = gtk_label_new("");
     gtk_widget_add_css_class(toast_label_, "zen-toast");
@@ -958,7 +1150,8 @@ void BrowserWindow::restore_or_seed_tabs(const std::string& initial_url) {
                 if (st.active) active_id = id;
             }
             if (!initial_url.empty()) {
-                create_tab(resolve_input_to_url(initial_url), true, false, active_workspace_id_);
+                create_tab(zenlite::resolve_input_to_url(initial_url, config_.search_engine),
+                           true, false, active_workspace_id_);
                 return;
             }
             if (active_id < 0 && !tabs_.empty()) active_id = tabs_.back()->id;
@@ -973,7 +1166,9 @@ void BrowserWindow::restore_or_seed_tabs(const std::string& initial_url) {
     create_tab("https://github.com", false, true, 0, nullptr, "GitHub");
     create_tab("https://duckduckgo.com", false, true, 0, nullptr, "DuckDuckGo");
 
-    std::string start_url = initial_url.empty() ? kNewTabUrl : resolve_input_to_url(initial_url);
+    std::string start_url = initial_url.empty()
+                                ? kNewTabUrl
+                                : zenlite::resolve_input_to_url(initial_url, config_.search_engine);
     create_tab(start_url, true, false, 0);
 }
 
@@ -1008,6 +1203,10 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
     bool alt = (state & GDK_ALT_MASK) != 0;
 
     if (keyval == GDK_KEY_Escape) {
+        if (self->quick_card_ && gtk_widget_get_visible(self->quick_card_)) {
+            self->toggle_quick_switcher(false);
+            return TRUE;
+        }
         if (gtk_widget_get_visible(self->pwd_prompt_card_)) {
             self->hide_password_prompt();
             return TRUE;
@@ -1034,6 +1233,10 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
     if (alt && !ctrl) {
         if (keyval == GDK_KEY_Left) { self->go_back(); return TRUE; }
         if (keyval == GDK_KEY_Right) { self->go_forward(); return TRUE; }
+        if (keyval == GDK_KEY_q || keyval == GDK_KEY_Q) {
+            self->toggle_quick_switcher(!gtk_widget_get_visible(self->quick_card_));
+            return TRUE;
+        }
         if (keyval == GDK_KEY_d || keyval == GDK_KEY_D) {
             GtkWidget* entry = (self->config_.layout_mode == LayoutMode::ZenUnified && self->config_.sidebar_visible)
                                    ? self->url_entry_zen_ : self->url_entry_top_;
@@ -1041,25 +1244,45 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
             gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
             return TRUE;
         }
+        // Alt+1 / Alt+2 / Alt+3: Instant Zen Workspace switch!
+        if (keyval >= GDK_KEY_1 && keyval <= GDK_KEY_3) {
+            int wid = static_cast<int>(keyval - GDK_KEY_1);
+            if (wid < static_cast<int>(self->workspaces_.size())) {
+                self->switch_workspace(wid);
+                return TRUE;
+            }
+        }
     }
 
     if (!ctrl) return FALSE;
+
+    if (alt) {
+        if (keyval == GDK_KEY_s || keyval == GDK_KEY_S) {
+            self->toggle_split_view();
+            return TRUE;
+        }
+        if (keyval == GDK_KEY_c || keyval == GDK_KEY_C) {
+            self->config_.sidebar_visible = !self->config_.sidebar_visible;
+            self->storage_.save_config(self->config_);
+            self->apply_layout_mode();
+            return TRUE;
+        }
+    }
 
     if (shift) {
         if (keyval == GDK_KEY_T || keyval == GDK_KEY_t) { self->reopen_closed_tab(); return TRUE; }
         if (keyval == GDK_KEY_S || keyval == GDK_KEY_s) { self->deep_purge_memory(); return TRUE; }
         if (keyval == GDK_KEY_I || keyval == GDK_KEY_i) { self->toggle_devtools(); return TRUE; }
-        if (keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Tab) { self->switch_relative_tab(-1); return TRUE; }
-    }
-
-    if (alt && (keyval == GDK_KEY_c || keyval == GDK_KEY_C)) {
-        self->config_.sidebar_visible = !self->config_.sidebar_visible;
-        self->storage_.save_config(self->config_);
-        self->apply_layout_mode();
-        return TRUE;
+        if (keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Tab) { self->switch_mru_tab(true); return TRUE; }
     }
 
     switch (keyval) {
+        case GDK_KEY_k: case GDK_KEY_K:
+            self->toggle_quick_switcher(!gtk_widget_get_visible(self->quick_card_));
+            return TRUE;
+        case GDK_KEY_n: case GDK_KEY_N:
+            self->launch_new_window();
+            return TRUE;
         case GDK_KEY_t: case GDK_KEY_T:
             self->create_tab(kNewTabUrl, true, false, self->active_workspace_id_);
             return TRUE;
@@ -1088,7 +1311,7 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
             self->toggle_bookmark_current();
             return TRUE;
         case GDK_KEY_Tab:
-            self->switch_relative_tab(1);
+            self->switch_mru_tab(false);
             return TRUE;
         case GDK_KEY_plus: case GDK_KEY_equal:
             self->adjust_zoom(0.1);
@@ -1133,6 +1356,121 @@ Tab* BrowserWindow::active_tab() {
     return find_tab(active_tab_id_);
 }
 
+Tab* BrowserWindow::split_tab() {
+    return is_split_active() ? find_tab(split_tab_id_) : nullptr;
+}
+
+void BrowserWindow::record_mru(int tab_id) {
+    mru_tab_ids_.erase(std::remove(mru_tab_ids_.begin(), mru_tab_ids_.end(), tab_id), mru_tab_ids_.end());
+    mru_tab_ids_.insert(mru_tab_ids_.begin(), tab_id);
+}
+
+void BrowserWindow::detach_split_webview() {
+    if (!split_right_box_) return;
+    GtkWidget* child = gtk_widget_get_first_child(split_right_box_);
+    while (child) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        int tid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child), "zen-tab-id"));
+        g_object_ref(child);
+        gtk_box_remove(GTK_BOX(split_right_box_), child);
+        if (find_tab(tid)) {
+            std::string stack_name = "tab-" + std::to_string(tid);
+            gtk_stack_add_named(GTK_STACK(web_stack_), child, stack_name.c_str());
+        }
+        g_object_unref(child);
+        child = next;
+    }
+    gtk_widget_set_visible(split_right_box_, FALSE);
+}
+
+void BrowserWindow::toggle_split_view(int target_tab_id) {
+    if (target_tab_id < 0 && is_split_active()) {
+        close_split_view();
+        show_toast("已退出分屏视图");
+        return;
+    }
+
+    int chosen = target_tab_id;
+    if (chosen < 0 || chosen == active_tab_id_) {
+        for (int mid : mru_tab_ids_) {
+            Tab* cand = find_tab(mid);
+            if (cand && cand->id != active_tab_id_ && cand->url != kNewTabUrl) {
+                chosen = cand->id;
+                break;
+            }
+        }
+        if (chosen < 0 || chosen == active_tab_id_) {
+            for (const auto& t : tabs_) {
+                if (t->id != active_tab_id_ && t->url != kNewTabUrl) {
+                    chosen = t->id;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (chosen < 0 || chosen == active_tab_id_) {
+        show_toast("需要至少 2 个网页标签才能开启分屏（按 Ctrl+K 选标签 + Shift+Enter 分屏）");
+        return;
+    }
+
+    Tab* cur = active_tab();
+    if (!cur || cur->url == kNewTabUrl) {
+        activate_tab(chosen);
+        return;
+    }
+
+    detach_split_webview();
+    split_tab_id_ = chosen;
+    Tab* st = split_tab();
+    if (!st) {
+        split_tab_id_ = -1;
+        return;
+    }
+
+    st->last_active = std::time(nullptr);
+    if (st->hibernated || !st->webview) {
+        wake_tab(st);
+    }
+    if (st->webview) {
+        g_object_ref(st->webview);
+        if (gtk_widget_get_parent(st->webview) == web_stack_) {
+            gtk_stack_remove(GTK_STACK(web_stack_), st->webview);
+        }
+        gtk_box_append(GTK_BOX(split_right_box_), st->webview);
+        g_object_unref(st->webview);
+        gtk_widget_set_visible(split_right_box_, TRUE);
+        int pw = gtk_widget_get_width(split_paned_);
+        if (pw > 200) gtk_paned_set_position(GTK_PANED(split_paned_), pw / 2);
+        show_toast("分屏双开：" + shorten_label(cur->title, 18) + "  |  " + shorten_label(st->title, 18));
+    }
+
+    rebuild_sidebar_tabs();
+    sync_toolbar_to_active_tab();
+    update_memory_hud();
+}
+
+void BrowserWindow::close_split_view() {
+    detach_split_webview();
+    split_tab_id_ = -1;
+    rebuild_sidebar_tabs();
+    sync_toolbar_to_active_tab();
+}
+
+void BrowserWindow::launch_new_window() {
+    char exe_buf[4096]{};
+    ssize_t len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    std::string exe = (len > 0) ? std::string(exe_buf, static_cast<size_t>(len)) : "zenlite";
+    char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>("--new-instance"), nullptr};
+    GError* err = nullptr;
+    if (g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err)) {
+        show_toast("已打开独立新窗口");
+    } else {
+        if (err) g_error_free(err);
+        show_toast("打开独立新窗口失败");
+    }
+}
+
 int BrowserWindow::count_awake_in_process_group(int group_id, int exclude_tab_id) const {
     if (group_id <= 0) return 0;
     int count = 0;
@@ -1151,7 +1489,13 @@ void BrowserWindow::terminate_webview_safely(Tab* tab) {
     if (count_awake_in_process_group(tab->process_group_id, tab->id) == 0) {
         webkit_web_view_terminate_web_process(WEBKIT_WEB_VIEW(tab->webview));
     }
-    gtk_stack_remove(GTK_STACK(web_stack_), tab->webview);
+    GtkWidget* parent = gtk_widget_get_parent(tab->webview);
+    if (parent == web_stack_) {
+        gtk_stack_remove(GTK_STACK(web_stack_), tab->webview);
+    } else if (parent == split_right_box_) {
+        gtk_box_remove(GTK_BOX(split_right_box_), tab->webview);
+        gtk_widget_set_visible(split_right_box_, FALSE);
+    }
     tab->webview = nullptr;
     tab->process_group_id = 0;
 }
@@ -1353,6 +1697,28 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
         return FALSE;
     }), this);
 
+    // Auto-recover from WebProcess crashes or OOM termination (prevents stuck blank viewport)
+    g_signal_connect(wv, "web-process-terminated",
+        G_CALLBACK(+[](WebKitWebView* view, WebKitWebProcessTerminationReason reason, gpointer ud) {
+            if (reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API) return;
+            auto* self = static_cast<BrowserWindow*>(ud);
+            int tid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "zen-tab-id"));
+            Tab* t = self->find_tab(tid);
+            if (!t) return;
+            std::time_t now = std::time(nullptr);
+            bool visible = (tid == self->active_tab_id_ || tid == self->split_tab_id_);
+            if (visible && (now - t->last_crash_reload >= 10)) {
+                t->last_crash_reload = now;
+                webkit_web_view_reload(view);
+                self->show_toast(reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
+                                     ? "⚠ 网页超出内存限制，已自动恢复加载"
+                                     : "⚠ 网页渲染进程异常退出，已自动重新加载");
+            } else if (!visible) {
+                self->hibernate_tab(tid);
+                self->schedule_sidebar_rebuild();
+            }
+        }), this);
+
     if (!related_view) {
         if (tab->session_state) {
             // Lossless hibernation wake: restore full Back/Forward navigation history!
@@ -1382,15 +1748,44 @@ void BrowserWindow::activate_tab(int tab_id) {
     Tab* t = find_tab(tab_id);
     if (!t) return;
 
+    // Clicking the right-hand split tab swaps left/right focus without destroying Split View
+    if (is_split_active() && tab_id == split_tab_id_) {
+        detach_split_webview();
+        std::swap(active_tab_id_, split_tab_id_);
+        record_mru(active_tab_id_);
+        Tab* left = active_tab();
+        Tab* right = split_tab();
+        if (left && left->webview) {
+            std::string stack_name = "tab-" + std::to_string(left->id);
+            gtk_stack_set_visible_child_name(GTK_STACK(web_stack_), stack_name.c_str());
+        }
+        if (right && right->webview) {
+            g_object_ref(right->webview);
+            if (gtk_widget_get_parent(right->webview) == web_stack_) {
+                gtk_stack_remove(GTK_STACK(web_stack_), right->webview);
+            }
+            gtk_box_append(GTK_BOX(split_right_box_), right->webview);
+            g_object_unref(right->webview);
+            gtk_widget_set_visible(split_right_box_, TRUE);
+        }
+        rebuild_sidebar_tabs();
+        sync_toolbar_to_active_tab();
+        if (left && left->webview) gtk_widget_grab_focus(left->webview);
+        return;
+    }
+
     if (!t->pinned && t->workspace_id != active_workspace_id_) {
+        if (is_split_active()) close_split_view();
         active_workspace_id_ = t->workspace_id;
         rebuild_workspace_bar();
     }
 
     active_tab_id_ = tab_id;
+    record_mru(tab_id);
     t->last_active = std::time(nullptr);
 
     if (t->url == kNewTabUrl && !t->webview) {
+        if (is_split_active()) close_split_view();
         t->hibernated = false;
         gtk_stack_set_visible_child_name(GTK_STACK(web_stack_), "ntp");
         gtk_widget_set_visible(load_progress_bar_, FALSE);
@@ -1422,7 +1817,8 @@ void BrowserWindow::activate_tab(int tab_id) {
 bool BrowserWindow::hibernate_tab(int tab_id) {
     Tab* t = find_tab(tab_id);
     if (!t || t->hibernated || !t->webview) return false;
-    if (t->id == active_tab_id_) return false;
+    if (t->id == active_tab_id_ || t->id == split_tab_id_) return false;
+    if (t->has_active_download) return false;
 
     const char* uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(t->webview));
     const char* title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(t->webview));
@@ -1450,10 +1846,11 @@ bool BrowserWindow::hibernate_tab(int tab_id) {
 int BrowserWindow::hibernate_inactive_tabs(bool include_other_workspaces) {
     int count = 0;
     for (auto& t : tabs_) {
-        if (t->id == active_tab_id_) continue;
+        if (t->id == active_tab_id_ || t->id == split_tab_id_) continue;
         if (t->hibernated || !t->webview) continue;
         if (!include_other_workspaces && t->workspace_id == active_workspace_id_) continue;
         if (t->is_playing_audio && !t->is_muted) continue;
+        if (t->has_active_download) continue;
         if (hibernate_tab(t->id)) count++;
     }
     if (count > 0) {
@@ -1462,6 +1859,18 @@ int BrowserWindow::hibernate_inactive_tabs(bool include_other_workspaces) {
         update_memory_hud();
     }
     return count;
+}
+
+MemoryPolicyConfig BrowserWindow::current_memory_policy_config() const {
+    MemoryPolicyConfig cfg = MemoryPolicyConfig::linux_balanced();
+    if (config_.memory_profile == MemoryProfile::Extreme) cfg = MemoryPolicyConfig::linux_extreme();
+    else if (config_.memory_profile == MemoryProfile::Relaxed) cfg = MemoryPolicyConfig::linux_relaxed();
+
+    if (config_.pss_limit_mb > 0) cfg.browser_budget_mb = static_cast<double>(config_.pss_limit_mb);
+    cfg.max_live_tabs = config_.max_awake_tabs;
+    cfg.freeze_idle_sec = config_.idle_sleep_seconds;
+    cfg.sys_oom_guard = config_.sys_oom_guard;
+    return cfg;
 }
 
 void BrowserWindow::deep_purge_memory() {
@@ -1493,47 +1902,60 @@ void BrowserWindow::check_memory_pressure_and_reclaim(const MemorySnapshot& snap
     std::time_t now = std::time(nullptr);
     if (now - last_auto_reclaim_ < 20) return;
 
-    double pss_mb = snap.total_pss_mb();
-    bool pss_over = (config_.pss_limit_mb > 0 && pss_mb > static_cast<double>(config_.pss_limit_mb));
-    bool sys_pressure = config_.sys_oom_guard && snap.sys_total_kb > 0 &&
-                        (snap.sys_used_percent() >= 88.0 || snap.sys_available_mb() < 512.0);
-    if (!pss_over && !sys_pressure) return;
+    std::vector<TabPolicyInput> inputs;
+    inputs.reserve(tabs_.size());
+    for (const auto& t : tabs_) {
+        TabLifecycleState st = TabLifecycleState::Discarded;
+        if (t->url == kNewTabUrl && !t->webview) st = TabLifecycleState::Ntp;
+        else if (t->webview && !t->hibernated) st = TabLifecycleState::Active;
 
-    // Collect awake non-active, non-audible background tabs ordered oldest-first
-    std::vector<Tab*> candidates;
-    for (auto& t : tabs_) {
-        if (t->id == active_tab_id_) continue;
-        if (t->hibernated || !t->webview) continue;
-        if (t->is_playing_audio && !t->is_muted) continue;
-        candidates.push_back(t.get());
+        bool visible_now = (t->id == active_tab_id_ || t->id == split_tab_id_);
+        inputs.push_back({
+            t->id, t->workspace_id, st, visible_now, t->pinned,
+            t->is_playing_audio, t->is_muted, t->has_active_download, false,
+            static_cast<int64_t>(t->last_active), 0, 0.0
+        });
     }
 
-    std::sort(candidates.begin(), candidates.end(), [](Tab* a, Tab* b) {
-        return a->last_active < b->last_active;
-    });
+    MemoryPolicySnapshot psnap;
+    psnap.browser_mb = snap.total_pss_mb();
+    psnap.sys_used_percent = snap.sys_used_percent();
+    psnap.sys_available_mb = snap.sys_available_mb();
+    psnap.now_sec = static_cast<int64_t>(now);
+
+    PolicyDecision dec = evaluate_memory_policy(psnap, inputs, current_memory_policy_config());
+    if (dec.actions.empty()) return;
 
     int slept = 0;
-    // Under system OOM pressure, reclaim all background tabs; under PSS budget, reclaim oldest half (at least 1)
-    size_t target_reclaim = sys_pressure ? candidates.size()
-                                         : std::max<size_t>(1, (candidates.size() + 1) / 2);
-    for (size_t i = 0; i < candidates.size() && i < target_reclaim; ++i) {
-        if (hibernate_tab(candidates[i]->id)) slept++;
+    bool trim_req = false;
+    for (const auto& act : dec.actions) {
+        // On WebKitGTK, both DiscardTab and idle/pressure FreezeTab hibernate losslessly (with session_state)
+        if (act.kind == PolicyActionKind::DiscardTab ||
+            (act.kind == PolicyActionKind::FreezeTab && dec.level >= PressureLevel::Moderate)) {
+            if (hibernate_tab(act.tab_id)) slept++;
+        } else if (act.kind == PolicyActionKind::TrimHostWorkingSet) {
+            trim_req = true;
+        }
     }
 
-    if (webkit_initialized_ && network_session_) {
+    if (dec.level >= PressureLevel::Moderate && webkit_initialized_ && network_session_) {
         WebKitWebsiteDataManager* mgr = webkit_network_session_get_website_data_manager(network_session_);
         webkit_website_data_manager_clear(mgr, WEBKIT_WEBSITE_DATA_MEMORY_CACHE, 0, nullptr, nullptr, nullptr);
     }
 
-    if (slept > 0 || sys_pressure) {
-        last_auto_reclaim_ = now;
+    if (slept > 0 || trim_req) {
+        if (dec.level >= PressureLevel::Moderate) last_auto_reclaim_ = now;
         trim_heap_memory();
         if (slept > 0) {
             schedule_sidebar_rebuild();
-            std::string reason = sys_pressure
-                ? ("🛡 系统内存 " + std::to_string(static_cast<int>(snap.sys_used_percent())) + "% · 自动休眠 ")
-                : "🛡 内存超过预算 · 自动休眠 ";
-            show_toast(reason + std::to_string(slept) + " 个后台标签");
+            if (dec.level >= PressureLevel::Moderate) {
+                bool sys_pressure = (snap.sys_total_kb > 0 &&
+                                     (snap.sys_used_percent() >= 90.0 || snap.sys_available_mb() < 512.0));
+                std::string reason = sys_pressure
+                    ? ("🛡 系统内存 " + std::to_string(static_cast<int>(snap.sys_used_percent())) + "% · 自动休眠 ")
+                    : "🛡 内存超过预算 · 自动休眠 ";
+                show_toast(reason + std::to_string(slept) + " 个后台标签");
+            }
         }
     }
 }
@@ -1541,28 +1963,32 @@ void BrowserWindow::check_memory_pressure_and_reclaim(const MemorySnapshot& snap
 void BrowserWindow::enforce_awake_tab_budget() {
     if (config_.max_awake_tabs <= 0) return;
 
-    std::vector<Tab*> awake_bg;
-    int total_awake = 0;
-    for (auto& t : tabs_) {
-        if (!t->hibernated && t->webview) {
-            total_awake++;
-            if (t->id != active_tab_id_ && !(t->is_playing_audio && !t->is_muted)) {
-                awake_bg.push_back(t.get());
-            }
-        }
+    std::vector<TabPolicyInput> inputs;
+    inputs.reserve(tabs_.size());
+    std::time_t now = std::time(nullptr);
+    for (const auto& t : tabs_) {
+        TabLifecycleState st = TabLifecycleState::Discarded;
+        if (t->url == kNewTabUrl && !t->webview) st = TabLifecycleState::Ntp;
+        else if (t->webview && !t->hibernated) st = TabLifecycleState::Active;
+        bool visible_now = (t->id == active_tab_id_ || t->id == split_tab_id_);
+        inputs.push_back({
+            t->id, t->workspace_id, st, visible_now, t->pinned,
+            t->is_playing_audio, t->is_muted, t->has_active_download, false,
+            static_cast<int64_t>(t->last_active), 0, 0.0
+        });
     }
 
-    if (total_awake <= config_.max_awake_tabs) return;
+    MemoryPolicySnapshot psnap;
+    psnap.now_sec = static_cast<int64_t>(now);
+    MemoryPolicyConfig cfg = current_memory_policy_config();
+    cfg.freeze_idle_sec = 0; // Budget enforcement only here
+    cfg.browser_budget_mb = 0.0;
+    cfg.sys_oom_guard = false;
 
-    std::sort(awake_bg.begin(), awake_bg.end(), [](Tab* a, Tab* b) {
-        return a->last_active < b->last_active;
-    });
-
-    int to_sleep = total_awake - config_.max_awake_tabs;
+    PolicyDecision dec = evaluate_memory_policy(psnap, inputs, cfg);
     int slept = 0;
-    for (Tab* candidate : awake_bg) {
-        if (slept >= to_sleep) break;
-        if (hibernate_tab(candidate->id)) slept++;
+    for (const auto& act : dec.actions) {
+        if (act.kind == PolicyActionKind::DiscardTab && hibernate_tab(act.tab_id)) slept++;
     }
     if (slept > 0) trim_heap_memory();
 }
@@ -1570,6 +1996,11 @@ void BrowserWindow::enforce_awake_tab_budget() {
 void BrowserWindow::close_tab(int tab_id) {
     auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto& t) { return t->id == tab_id; });
     if (it == tabs_.end()) return;
+
+    if (tab_id == split_tab_id_) {
+        detach_split_webview();
+        split_tab_id_ = -1;
+    }
 
     Tab* closing = it->get();
     if (closing->url != kNewTabUrl) {
@@ -1592,6 +2023,7 @@ void BrowserWindow::close_tab(int tab_id) {
     bool was_active = (tab_id == active_tab_id_);
     int idx = static_cast<int>(it - tabs_.begin());
     tabs_.erase(it);
+    mru_tab_ids_.erase(std::remove(mru_tab_ids_.begin(), mru_tab_ids_.end(), tab_id), mru_tab_ids_.end());
     trim_heap_memory();
 
     if (tabs_.empty()) {
@@ -1601,16 +2033,24 @@ void BrowserWindow::close_tab(int tab_id) {
 
     if (was_active) {
         int next_id = -1;
-        for (int i = std::min(idx, static_cast<int>(tabs_.size()) - 1); i >= 0; --i) {
-            if (tabs_[i]->workspace_id == active_workspace_id_ || tabs_[i]->pinned) {
-                next_id = tabs_[i]->id;
-                break;
+        if (split_tab_id_ >= 0) {
+            next_id = split_tab_id_;
+            detach_split_webview();
+            split_tab_id_ = -1;
+        }
+        if (next_id < 0) {
+            for (int i = std::min(idx, static_cast<int>(tabs_.size()) - 1); i >= 0; --i) {
+                if (tabs_[i]->workspace_id == active_workspace_id_ || tabs_[i]->pinned) {
+                    next_id = tabs_[i]->id;
+                    break;
+                }
             }
         }
         if (next_id < 0) next_id = tabs_.front()->id;
         activate_tab(next_id);
     } else {
         rebuild_sidebar_tabs();
+        sync_toolbar_to_active_tab();
         update_memory_hud();
         save_session_now();
     }
@@ -1646,14 +2086,25 @@ void BrowserWindow::move_tab_to_workspace(int tab_id, int workspace_id) {
 
 void BrowserWindow::switch_workspace(int workspace_id) {
     if (workspace_id == active_workspace_id_) return;
+    if (is_split_active()) close_split_view();
     int prev_ws = active_workspace_id_;
     active_workspace_id_ = workspace_id;
 
     int target_tab_id = -1;
-    for (auto& t : tabs_) {
-        if (!t->pinned && t->workspace_id == workspace_id) {
-            target_tab_id = t->id;
+    // Prefer most recently used tab in the target workspace
+    for (int mid : mru_tab_ids_) {
+        Tab* cand = find_tab(mid);
+        if (cand && !cand->pinned && cand->workspace_id == workspace_id) {
+            target_tab_id = cand->id;
             break;
+        }
+    }
+    if (target_tab_id < 0) {
+        for (auto& t : tabs_) {
+            if (!t->pinned && t->workspace_id == workspace_id) {
+                target_tab_id = t->id;
+                break;
+            }
         }
     }
     if (target_tab_id < 0) {
@@ -1680,7 +2131,15 @@ void BrowserWindow::switch_workspace(int workspace_id) {
     update_memory_hud();
 }
 
-void BrowserWindow::switch_relative_tab(int delta) {
+void BrowserWindow::switch_mru_tab(bool reverse) {
+    if (!reverse) {
+        for (int mid : mru_tab_ids_) {
+            if (mid != active_tab_id_ && find_tab(mid)) {
+                activate_tab(mid);
+                return;
+            }
+        }
+    }
     std::vector<int> visible_ids;
     for (auto& t : tabs_) {
         if (t->pinned || t->workspace_id == active_workspace_id_) {
@@ -1690,39 +2149,177 @@ void BrowserWindow::switch_relative_tab(int delta) {
     if (visible_ids.size() <= 1) return;
     auto it = std::find(visible_ids.begin(), visible_ids.end(), active_tab_id_);
     int cur = (it != visible_ids.end()) ? static_cast<int>(it - visible_ids.begin()) : 0;
+    int delta = reverse ? -1 : 1;
     int next = (cur + delta + static_cast<int>(visible_ids.size())) % static_cast<int>(visible_ids.size());
-    activate_tab(visible_ids[next]);
+    activate_tab(visible_ids[static_cast<size_t>(next)]);
 }
 
-std::string BrowserWindow::resolve_input_to_url(const std::string& raw) const {
-    size_t start = raw.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) return kNewTabUrl;
-    size_t end = raw.find_last_not_of(" \t\r\n");
-    std::string s = raw.substr(start, end - start + 1);
+// === Zen Quick Switcher Command Palette (Ctrl+K) ===
 
-    if (s == kNewTabUrl || s.rfind("http://", 0) == 0 || s.rfind("https://", 0) == 0 ||
-        s.rfind("file://", 0) == 0 || s.rfind("about:", 0) == 0) {
-        return s;
+void BrowserWindow::toggle_quick_switcher(bool show) {
+    if (!quick_card_) return;
+    if (show) {
+        if (gtk_widget_get_visible(find_bar_)) toggle_find_bar(false);
+        if (suggest_popover_) gtk_popover_popdown(GTK_POPOVER(suggest_popover_));
+        gtk_editable_set_text(GTK_EDITABLE(quick_entry_), "");
+        refresh_quick_switcher_results("");
+        gtk_widget_set_visible(quick_card_, TRUE);
+        gtk_widget_grab_focus(quick_entry_);
+    } else {
+        gtk_widget_set_visible(quick_card_, FALSE);
+        if (Tab* t = active_tab(); t && t->webview) {
+            gtk_widget_grab_focus(t->webview);
+        }
+    }
+}
+
+void BrowserWindow::refresh_quick_switcher_results(const std::string& query) {
+    quick_items_.clear();
+    quick_selected_ = 0;
+    std::string qlow = to_lower_ascii(query);
+
+    auto ws_name = [&](int wid) -> std::string {
+        for (const auto& ws : workspaces_) if (ws.id == wid) return ws.name;
+        return "工作";
+    };
+
+    // 1. Open tabs across ALL workspaces (MRU prioritized)
+    std::vector<Tab*> ordered;
+    for (int mid : mru_tab_ids_) {
+        if (Tab* t = find_tab(mid)) ordered.push_back(t);
+    }
+    for (const auto& t : tabs_) {
+        if (std::find(ordered.begin(), ordered.end(), t.get()) == ordered.end()) {
+            ordered.push_back(t.get());
+        }
     }
 
-    bool has_space = s.find(' ') != std::string::npos;
-    bool looks_local = (s.rfind("localhost", 0) == 0 || s.rfind("127.", 0) == 0 || s.rfind("192.168.", 0) == 0);
-    bool has_dot = s.find('.') != std::string::npos;
+    for (Tab* t : ordered) {
+        if (t->url == kNewTabUrl) continue;
+        if (!qlow.empty() &&
+            to_lower_ascii(t->title).find(qlow) == std::string::npos &&
+            to_lower_ascii(t->url).find(qlow) == std::string::npos) {
+            continue;
+        }
+        std::string badge = ws_name(t->workspace_id);
+        if (t->id == active_tab_id_) badge += " · 当前";
+        else if (t->id == split_tab_id_) badge += " · 分屏";
+        else if (t->hibernated) badge += " · 0MB";
+        quick_items_.push_back({QuickSwitchEntry::Kind::OpenTab, t->id, t->title, t->url, t->url, badge});
+        if (quick_items_.size() >= 6) break;
+    }
 
-    if (!has_space && looks_local) return "http://" + s;
-    if (!has_space && has_dot) return "https://" + s;
+    // 2. Bookmarks
+    for (const auto& b : bookmarks_) {
+        if (quick_items_.size() >= 8) break;
+        if (!qlow.empty() &&
+            to_lower_ascii(b.title).find(qlow) == std::string::npos &&
+            to_lower_ascii(b.url).find(qlow) == std::string::npos) {
+            continue;
+        }
+        quick_items_.push_back({QuickSwitchEntry::Kind::Bookmark, -1, b.title, b.url, b.url, "★ 书签"});
+    }
 
-    std::string encoded = url_encode(s);
-    if (config_.search_engine == "google") return "https://www.google.com/search?q=" + encoded;
-    if (config_.search_engine == "bing") return "https://www.bing.com/search?q=" + encoded;
-    if (config_.search_engine == "baidu") return "https://www.baidu.com/s?wd=" + encoded;
-    return "https://duckduckgo.com/?q=" + encoded;
+    // 3. Recent History
+    for (const auto& h : history_) {
+        if (quick_items_.size() >= 8) break;
+        if (!qlow.empty() &&
+            to_lower_ascii(h.title).find(qlow) == std::string::npos &&
+            to_lower_ascii(h.url).find(qlow) == std::string::npos) {
+            continue;
+        }
+        quick_items_.push_back({QuickSwitchEntry::Kind::History, -1, h.title, h.url, h.url, "🕒 历史"});
+    }
+
+    // 4. Direct search / URL open option when query is non-empty
+    if (!query.empty()) {
+        std::string target = zenlite::resolve_input_to_url(query, config_.search_engine);
+        quick_items_.push_back({QuickSwitchEntry::Kind::Navigate, -1,
+                                "打开 / 搜索: " + query, target, target, "新标签"});
+    }
+
+    render_quick_switcher_rows();
+}
+
+void BrowserWindow::render_quick_switcher_rows() {
+    if (!quick_list_box_) return;
+    GtkWidget* child = gtk_widget_get_first_child(quick_list_box_);
+    while (child) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        gtk_box_remove(GTK_BOX(quick_list_box_), child);
+        child = next;
+    }
+
+    if (quick_items_.empty()) {
+        GtkWidget* empty = gtk_label_new("输入关键词搜标签 / 书签 / 历史，或直接回车搜索网页");
+        gtk_widget_add_css_class(empty, "zen-pop-desc");
+        gtk_widget_set_halign(empty, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(quick_list_box_), empty);
+        return;
+    }
+
+    int count = std::min<int>(static_cast<int>(quick_items_.size()), 8);
+    for (int i = 0; i < count; ++i) {
+        const auto& item = quick_items_[static_cast<size_t>(i)];
+        GtkWidget* btn = gtk_button_new();
+        gtk_widget_add_css_class(btn, "zen-quick-row");
+        if (i == quick_selected_) gtk_widget_add_css_class(btn, "selected");
+
+        GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        GtkWidget* vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_set_hexpand(vbox, TRUE);
+
+        GtkWidget* tlbl = gtk_label_new(shorten_label(item.title, 48).c_str());
+        gtk_widget_add_css_class(tlbl, "zen-quick-title");
+        gtk_widget_set_halign(tlbl, GTK_ALIGN_START);
+        gtk_label_set_ellipsize(GTK_LABEL(tlbl), PANGO_ELLIPSIZE_END);
+
+        GtkWidget* slbl = gtk_label_new(shorten_label(item.subtitle, 62).c_str());
+        gtk_widget_add_css_class(slbl, "zen-quick-sub");
+        gtk_widget_set_halign(slbl, GTK_ALIGN_START);
+        gtk_label_set_ellipsize(GTK_LABEL(slbl), PANGO_ELLIPSIZE_END);
+
+        gtk_box_append(GTK_BOX(vbox), tlbl);
+        gtk_box_append(GTK_BOX(vbox), slbl);
+
+        GtkWidget* blbl = gtk_label_new(item.badge.c_str());
+        gtk_widget_add_css_class(blbl, "zen-quick-badge");
+        gtk_widget_set_valign(blbl, GTK_ALIGN_CENTER);
+
+        gtk_box_append(GTK_BOX(hbox), vbox);
+        gtk_box_append(GTK_BOX(hbox), blbl);
+        gtk_button_set_child(GTK_BUTTON(btn), hbox);
+
+        g_object_set_data(G_OBJECT(btn), "quick-idx", GINT_TO_POINTER(i));
+        g_signal_connect(btn, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer ud) {
+            int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "quick-idx"));
+            static_cast<BrowserWindow*>(ud)->execute_quick_switcher(idx, false);
+        }), this);
+        gtk_box_append(GTK_BOX(quick_list_box_), btn);
+    }
+}
+
+void BrowserWindow::execute_quick_switcher(int index, bool open_in_split) {
+    if (index < 0 || index >= static_cast<int>(quick_items_.size())) {
+        toggle_quick_switcher(false);
+        return;
+    }
+    QuickSwitchEntry item = quick_items_[static_cast<size_t>(index)];
+    toggle_quick_switcher(false);
+
+    if (item.kind == QuickSwitchEntry::Kind::OpenTab && item.tab_id >= 0) {
+        if (open_in_split) toggle_split_view(item.tab_id);
+        else activate_tab(item.tab_id);
+    } else {
+        int new_id = create_tab(item.url, !open_in_split, false, active_workspace_id_, nullptr, item.title);
+        if (open_in_split) toggle_split_view(new_id);
+    }
 }
 
 void BrowserWindow::navigate_active(const std::string& raw_input) {
     Tab* t = active_tab();
     if (!t) return;
-    std::string url = resolve_input_to_url(raw_input);
+    std::string url = zenlite::resolve_input_to_url(raw_input, config_.search_engine);
 
     if (url == kNewTabUrl) {
         // Switching back to native New Tab tears down WebView immediately (0 MB!)
@@ -1824,6 +2421,10 @@ void BrowserWindow::handle_password_script_message(const std::string& json_paylo
         if (!creds.empty()) {
             autofill_active_tab(creds.front(), false);
         }
+        for (auto& c : creds) {
+            if (!c.password.empty()) OPENSSL_cleanse(c.password.data(), c.password.size());
+            if (!c.username.empty()) OPENSSL_cleanse(c.username.data(), c.username.size());
+        }
         return;
     }
 
@@ -1840,9 +2441,12 @@ void BrowserWindow::handle_password_script_message(const std::string& json_paylo
         }
 
         if (config_.password_autosave_silent) {
-            vault_.save_or_update(origin, username, password);
-            show_toast(status == 2 ? "🔑 已自动加密更新密码" : "🔑 已自动加密保存密码");
-            sync_toolbar_to_active_tab();
+            if (vault_.save_or_update(origin, username, password)) {
+                show_toast(status == 2 ? "🔑 已自动加密更新密码" : "🔑 已自动加密保存密码");
+                sync_toolbar_to_active_tab();
+            } else {
+                show_toast("❌ 密码写入失败，请检查磁盘空间或权限");
+            }
         } else {
             show_password_prompt(origin, username, password, status == 2);
         }
@@ -1861,6 +2465,7 @@ void BrowserWindow::autofill_active_tab(const Credential& cred, bool force) {
         WEBKIT_WEB_VIEW(t->webview),
         script.c_str(), -1,
         kPwdWorld, nullptr, nullptr, nullptr, nullptr);
+    if (!script.empty()) OPENSSL_cleanse(script.data(), script.size());
     show_toast("🔑 已自动填充账号" + (cred.username.empty() ? "" : (": " + shorten_label(cred.username, 22))));
 }
 
@@ -2030,7 +2635,12 @@ void BrowserWindow::show_password_manager_popover(GtkWidget* anchor) {
                 gtk_widget_add_css_class(btn_fill, "zen-btn-primary");
                 auto* cred_copy = new Credential(c);
                 g_object_set_data_full(G_OBJECT(btn_fill), "cred", cred_copy,
-                                       +[](gpointer p) { delete static_cast<Credential*>(p); });
+                                       +[](gpointer p) {
+                                           auto* cr = static_cast<Credential*>(p);
+                                           if (!cr->password.empty()) OPENSSL_cleanse(cr->password.data(), cr->password.size());
+                                           if (!cr->username.empty()) OPENSSL_cleanse(cr->username.data(), cr->username.size());
+                                           delete cr;
+                                       });
                 g_signal_connect(btn_fill, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer ud) {
                     auto* cr = static_cast<Credential*>(g_object_get_data(G_OBJECT(b), "cred"));
                     GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
@@ -2263,6 +2873,7 @@ void BrowserWindow::rebuild_sidebar_tabs() {
         GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
         gtk_widget_add_css_class(row, "zen-tab-item");
         if (t->id == active_tab_id_) gtk_widget_add_css_class(row, "active-tab");
+        else if (is_split_active() && t->id == split_tab_id_) gtk_widget_add_css_class(row, "split-tab");
         if (t->hibernated) gtk_widget_add_css_class(row, "sleeping-tab");
 
         std::string tip = t->title + "\n" + t->url + (t->hibernated ? "\n☾ 已休眠 (0 MB，点击立即唤醒)" : "");
@@ -2381,8 +2992,8 @@ void BrowserWindow::sync_toolbar_to_active_tab() {
     gtk_button_set_icon_name(GTK_BUTTON(btn_bookmark_top_),
                              bookmarked ? "starred-symbolic" : "non-starred-symbolic");
 
-    // Highlight key icon if current site has saved credentials!
-    bool has_saved_pwd = !vault_.find_by_origin(t->url).empty();
+    // Highlight key icon if current site has saved credentials (zero plaintext copy!)
+    bool has_saved_pwd = vault_.has_credentials_for_origin(t->url);
     if (has_saved_pwd) {
         gtk_widget_add_css_class(btn_passwords_top_, "pwd-has-creds");
         gtk_widget_add_css_class(btn_passwords_zen_, "pwd-has-creds");
@@ -2391,13 +3002,25 @@ void BrowserWindow::sync_toolbar_to_active_tab() {
         gtk_widget_remove_css_class(btn_passwords_zen_, "pwd-has-creds");
     }
 
+    if (is_split_active()) {
+        gtk_widget_add_css_class(btn_split_top_, "active-toggle");
+        gtk_widget_add_css_class(btn_split_zen_, "active-toggle");
+    } else {
+        gtk_widget_remove_css_class(btn_split_top_, "active-toggle");
+        gtk_widget_remove_css_class(btn_split_zen_, "active-toggle");
+    }
+
     if (config_.adblock_enabled) gtk_widget_add_css_class(btn_shield_top_, "shield-on");
     else gtk_widget_remove_css_class(btn_shield_top_, "shield-on");
 
     if (config_.eco_mode) gtk_widget_add_css_class(btn_eco_top_, "eco-on");
     else gtk_widget_remove_css_class(btn_eco_top_, "eco-on");
 
-    gtk_window_set_title(GTK_WINDOW(window_), (t->title + " — ZenLite").c_str());
+    std::string win_title = t->title + " — ZenLite";
+    if (Tab* st = split_tab()) {
+        win_title = shorten_label(t->title, 26) + " | " + shorten_label(st->title, 26) + " — ZenLite";
+    }
+    gtk_window_set_title(GTK_WINDOW(window_), win_title.c_str());
 }
 
 void BrowserWindow::update_ntp_clock() {
@@ -2530,13 +3153,33 @@ gboolean BrowserWindow::on_idle_sleep_timer(gpointer user_data) {
     if (self->config_.idle_sleep_seconds <= 0) return G_SOURCE_CONTINUE;
 
     std::time_t now = std::time(nullptr);
+    std::vector<TabPolicyInput> inputs;
+    inputs.reserve(self->tabs_.size());
+    for (const auto& t : self->tabs_) {
+        TabLifecycleState st = TabLifecycleState::Discarded;
+        if (t->url == kNewTabUrl && !t->webview) st = TabLifecycleState::Ntp;
+        else if (t->webview && !t->hibernated) st = TabLifecycleState::Active;
+        bool visible_now = (t->id == self->active_tab_id_ || t->id == self->split_tab_id_);
+        inputs.push_back({
+            t->id, t->workspace_id, st, visible_now, t->pinned,
+            t->is_playing_audio, t->is_muted, t->has_active_download, false,
+            static_cast<int64_t>(t->last_active), 0, 0.0
+        });
+    }
+
+    MemoryPolicySnapshot psnap;
+    psnap.now_sec = static_cast<int64_t>(now);
+    MemoryPolicyConfig cfg = self->current_memory_policy_config();
+    cfg.browser_budget_mb = 0.0;
+    cfg.sys_oom_guard = false;
+    cfg.max_live_tabs = 0;
+
+    PolicyDecision dec = evaluate_memory_policy(psnap, inputs, cfg);
     int slept = 0;
-    for (auto& t : self->tabs_) {
-        if (t->id == self->active_tab_id_) continue;
-        if (t->hibernated || !t->webview) continue;
-        if (t->is_playing_audio && !t->is_muted) continue;
-        if (now - t->last_active >= self->config_.idle_sleep_seconds) {
-            if (self->hibernate_tab(t->id)) slept++;
+    for (const auto& act : dec.actions) {
+        if ((act.kind == PolicyActionKind::FreezeTab || act.kind == PolicyActionKind::DiscardTab) &&
+            self->hibernate_tab(act.tab_id)) {
+            slept++;
         }
     }
     if (slept > 0) {
@@ -2577,7 +3220,15 @@ void BrowserWindow::show_tab_context_menu(GtkWidget* anchor, int tab_id, double 
         gtk_box_append(GTK_BOX(box), btn);
     };
 
-    if (!t->hibernated && t->webview && t->id != active_tab_id_) {
+    if (t->url != kNewTabUrl && t->id != active_tab_id_) {
+        add_item(t->id == split_tab_id_ ? "◫  退出此标签的分屏" : "◫  分屏并排查看 (与当前页同屏)",
+                 [this, tab_id]() {
+                     if (tab_id == split_tab_id_) close_split_view();
+                     else toggle_split_view(tab_id);
+                 });
+    }
+
+    if (!t->hibernated && t->webview && t->id != active_tab_id_ && t->id != split_tab_id_) {
         add_item("☾  立即休眠 (释放内存)", [this, tab_id]() {
             if (hibernate_tab(tab_id)) {
                 trim_heap_memory();
@@ -2780,6 +3431,15 @@ void BrowserWindow::show_settings_popover(GtkWidget* anchor) {
         storage_.save_config(config_);
     });
 
+    GtkWidget* btn_new_win = gtk_button_new_with_label("🗔 新建独立窗口 (Ctrl+N)");
+    gtk_widget_add_css_class(btn_new_win, "zen-chip");
+    g_signal_connect(btn_new_win, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->launch_new_window();
+    }), this);
+    gtk_box_append(GTK_BOX(root), btn_new_win);
+
     GtkWidget* btn_clear = gtk_button_new_with_label("🧹 清理磁盘缓存与浏览历史");
     gtk_widget_add_css_class(btn_clear, "zen-chip");
     g_signal_connect_swapped(btn_clear, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
@@ -2955,6 +3615,9 @@ void BrowserWindow::toggle_bookmark_current() {
 }
 
 void BrowserWindow::toggle_find_bar(bool show) {
+    if (show && quick_card_ && gtk_widget_get_visible(quick_card_)) {
+        toggle_quick_switcher(false);
+    }
     gtk_widget_set_visible(find_bar_, show);
     if (show) {
         gtk_widget_grab_focus(find_entry_);
@@ -2986,12 +3649,30 @@ void BrowserWindow::adjust_zoom(double delta, bool reset) {
 }
 
 void BrowserWindow::on_download_started(WebKitNetworkSession*, WebKitDownload* download, gpointer user_data) {
+    auto* self = static_cast<BrowserWindow*>(user_data);
+    int dl_tab_id = -1;
+    if (WebKitWebView* view = webkit_download_get_web_view(download)) {
+        dl_tab_id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "zen-tab-id"));
+        if (Tab* t = self->find_tab(dl_tab_id)) {
+            t->has_active_download = true;
+        }
+    }
+    g_object_set_data(G_OBJECT(download), "zen-dl-tab-id", GINT_TO_POINTER(dl_tab_id));
+
     g_signal_connect(download, "decide-destination",
                      G_CALLBACK(&BrowserWindow::on_download_decide_destination), user_data);
+    g_signal_connect(download, "failed", G_CALLBACK(+[](WebKitDownload* d, GError*, gpointer ud) {
+        auto* s = static_cast<BrowserWindow*>(ud);
+        int tid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "zen-dl-tab-id"));
+        if (Tab* t = s->find_tab(tid)) t->has_active_download = false;
+    }), user_data);
     g_signal_connect(download, "finished", G_CALLBACK(+[](WebKitDownload* d, gpointer ud) {
+        auto* s = static_cast<BrowserWindow*>(ud);
+        int tid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "zen-dl-tab-id"));
+        if (Tab* t = s->find_tab(tid)) t->has_active_download = false;
         const char* dest = webkit_download_get_destination(d);
         std::string name = dest ? fs::path(dest).filename().string() : "文件";
-        static_cast<BrowserWindow*>(ud)->show_toast("✓ 下载完成: " + name);
+        s->show_toast("✓ 下载完成: " + name);
     }), user_data);
 }
 

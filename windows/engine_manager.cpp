@@ -20,6 +20,7 @@ EngineManager::EngineManager(const std::string& data_dir) {
 }
 
 EngineManager::~EngineManager() {
+    alive_->store(false);
     stop_engine();
 }
 
@@ -63,12 +64,14 @@ void EngineManager::start_create(MemoryProfile profile, bool with_extra_args) {
         options->put_AdditionalBrowserArguments(args.c_str());
     }
 
+    auto alive = alive_;
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr,
         user_data_folder_.c_str(),
         options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [this, profile, with_extra_args](HRESULT result, ICoreWebView2Environment* created_env) -> HRESULT {
+            [this, alive, profile, with_extra_args](HRESULT result, ICoreWebView2Environment* created_env) -> HRESULT {
+                if (!alive->load()) return S_OK;
                 if (FAILED(result) && with_extra_args) {
                     // Graceful fallback without AdditionalBrowserArguments
                     start_create(profile, false);
@@ -82,7 +85,8 @@ void EngineManager::start_create(MemoryProfile profile, bool with_extra_args) {
                     if (SUCCEEDED(env_.As(&env5))) {
                         env5->add_BrowserProcessExited(
                             Callback<ICoreWebView2BrowserProcessExitedEventHandler>(
-                                [this](ICoreWebView2Environment*, ICoreWebView2BrowserProcessExitedEventArgs*) -> HRESULT {
+                                [this, alive](ICoreWebView2Environment*, ICoreWebView2BrowserProcessExitedEventArgs*) -> HRESULT {
+                                    if (!alive->load()) return S_OK;
                                     env_.Reset();
                                     has_exited_token_ = false;
                                     if (on_engine_exited_) on_engine_exited_();

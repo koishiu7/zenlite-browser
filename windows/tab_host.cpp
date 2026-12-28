@@ -85,12 +85,17 @@ void TabHost::attach_and_load(HWND parent_hwnd,
 
     ComPtr<ICoreWebView2Environment> env_ref(env);
     TabCallbacks cbs = callbacks;
+    auto alive = alive_;
 
     env->CreateCoreWebView2Controller(
         parent_hwnd,
         Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-            [this, env_ref, adblock_enabled, eco_mode, dark_mode, cbs, &adblock](
+            [this, alive, env_ref, adblock_enabled, eco_mode, dark_mode, cbs, &adblock](
                 HRESULT hr, ICoreWebView2Controller* ctrl) -> HRESULT {
+                if (!*alive) {
+                    if (ctrl) ctrl->Close();
+                    return S_OK;
+                }
                 creating_ = false;
                 if (FAILED(hr) || !ctrl) {
                     is_loading = false;
@@ -147,12 +152,13 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                 // Attach 3-layer AdBlock + SPA memory-saver script
                 adblock.attach_to_webview(env_ref.Get(), webview_.Get(), adblock_enabled, eco_mode);
 
-                // Wire core WebView2 events
+                // Wire core WebView2 events (all guarded by alive_ against post-close callbacks)
                 EventRegistrationToken tok{};
 
                 webview_->add_SourceChanged(
                     Callback<ICoreWebView2SourceChangedEventHandler>(
-                        [this, cbs](ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
+                        [this, alive, cbs](ICoreWebView2* sender, ICoreWebView2SourceChangedEventArgs*) -> HRESULT {
+                            if (!*alive) return S_OK;
                             LPWSTR src = nullptr;
                             if (SUCCEEDED(sender->get_Source(&src)) && src) {
                                 std::string u = wide_cstr_to_utf8(src);
@@ -172,7 +178,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
 
                 webview_->add_DocumentTitleChanged(
                     Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
-                        [this, cbs](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+                        [this, alive, cbs](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+                            if (!*alive) return S_OK;
                             LPWSTR t = nullptr;
                             if (SUCCEEDED(sender->get_DocumentTitle(&t)) && t) {
                                 std::string utf8 = wide_cstr_to_utf8(t);
@@ -189,7 +196,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
 
                 webview_->add_NavigationStarting(
                     Callback<ICoreWebView2NavigationStartingEventHandler>(
-                        [this, cbs](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*) -> HRESULT {
+                        [this, alive, cbs](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*) -> HRESULT {
+                            if (!*alive) return S_OK;
                             is_loading = true;
                             if (cbs.on_state_changed) cbs.on_state_changed(id);
                             return S_OK;
@@ -198,7 +206,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
 
                 webview_->add_NavigationCompleted(
                     Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                        [this, cbs](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
+                        [this, alive, cbs](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
+                            if (!*alive) return S_OK;
                             is_loading = false;
                             LPWSTR src = nullptr;
                             if (SUCCEEDED(sender->get_Source(&src)) && src) {
@@ -215,7 +224,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
 
                 webview_->add_NewWindowRequested(
                     Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-                        [cbs](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                        [alive, cbs](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                            if (!*alive) return S_OK;
                             LPWSTR uri = nullptr;
                             if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
                                 std::string u = wide_cstr_to_utf8(uri);
@@ -231,7 +241,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
 
                 webview_->add_ContainsFullScreenElementChanged(
                     Callback<ICoreWebView2ContainsFullScreenElementChangedEventHandler>(
-                        [cbs](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+                        [alive, cbs](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+                            if (!*alive) return S_OK;
                             BOOL fs = FALSE;
                             sender->get_ContainsFullScreenElement(&fs);
                             if (cbs.on_fullscreen_changed) cbs.on_fullscreen_changed(fs != FALSE);
@@ -240,11 +251,10 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                     &tok);
 
                 // Auto-recover from Renderer/GPU/Browser process crashes (prevents permanent black screen!)
-                auto alive_pf = alive_;
                 webview_->add_ProcessFailed(
                     Callback<ICoreWebView2ProcessFailedEventHandler>(
-                        [this, alive_pf, cbs](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
-                            if (!*alive_pf) return S_OK;
+                        [this, alive, cbs](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                            if (!*alive) return S_OK;
                             COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
                             args->get_ProcessFailedKind(&kind);
                             if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
@@ -278,7 +288,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                     wv8->put_IsMuted(muted ? TRUE : FALSE);
                     wv8->add_IsDocumentPlayingAudioChanged(
                         Callback<ICoreWebView2IsDocumentPlayingAudioChangedEventHandler>(
-                            [this, cbs](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+                            [this, alive, cbs](ICoreWebView2* sender, IUnknown*) -> HRESULT {
+                                if (!*alive) return S_OK;
                                 ComPtr<ICoreWebView2_8> s8;
                                 if (SUCCEEDED(sender->QueryInterface(IID_PPV_ARGS(&s8)))) {
                                     BOOL playing = FALSE;
@@ -296,7 +307,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                 if (SUCCEEDED(webview_.As(&wv4))) {
                     wv4->add_DownloadStarting(
                         Callback<ICoreWebView2DownloadStartingEventHandler>(
-                            [this, cbs](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+                            [this, alive, cbs](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+                                if (!*alive) return S_OK;
                                 LPWSTR suggested = nullptr;
                                 std::string fname = "download.bin";
                                 if (SUCCEEDED(args->get_ResultFilePath(&suggested)) && suggested) {
@@ -322,8 +334,9 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                                     EventRegistrationToken dtok{};
                                     op->add_StateChanged(
                                         Callback<ICoreWebView2StateChangedEventHandler>(
-                                            [this, cbs, name = wide_to_utf8(dest.filename().wstring())](
+                                            [this, alive, cbs, name = wide_to_utf8(dest.filename().wstring())](
                                                 ICoreWebView2DownloadOperation* dop, IUnknown*) -> HRESULT {
+                                                if (!*alive) return S_OK;
                                                 COREWEBVIEW2_DOWNLOAD_STATE st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
                                                 dop->get_State(&st);
                                                 if (st != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS) {
@@ -344,7 +357,8 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                 // Forward keyboard shortcuts from inside WebView2 to ShellWindow
                 controller_->add_AcceleratorKeyPressed(
                     Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
-                        [cbs](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) -> HRESULT {
+                        [alive, cbs](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) -> HRESULT {
+                            if (!*alive) return S_OK;
                             COREWEBVIEW2_KEY_EVENT_KIND kind{};
                             args->get_KeyEventKind(&kind);
                             if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
@@ -574,8 +588,9 @@ void TabHost::go_back() {
         BOOL can = FALSE;
         webview_->get_CanGoBack(&can);
         if (can) {
-            webview_->GoBack();
+            navigating_from_ghost_ = true;
             ghost_history.step_back();
+            webview_->GoBack();
             return;
         }
     }
@@ -592,8 +607,9 @@ void TabHost::go_forward() {
         BOOL can = FALSE;
         webview_->get_CanGoForward(&can);
         if (can) {
-            webview_->GoForward();
+            navigating_from_ghost_ = true;
             ghost_history.step_forward();
+            webview_->GoForward();
             return;
         }
     }

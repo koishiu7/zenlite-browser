@@ -1,6 +1,7 @@
 #pragma once
 
 #include "memory_monitor.hpp"
+#include "memory_policy.hpp"
 #include "password_vault.hpp"
 #include "storage.hpp"
 
@@ -30,8 +31,10 @@ struct Tab {
     bool is_loading = false;
     bool is_playing_audio = false;
     bool is_muted = false;
+    bool has_active_download = false;
     double zoom_level = 1.0;
     std::time_t last_active = 0;
+    std::time_t last_crash_reload = 0;
 
     GtkWidget* webview = nullptr;       // nullptr when hibernated OR native New Tab (0 bytes WebKit RAM!)
     GdkTexture* favicon = nullptr;
@@ -49,6 +52,16 @@ struct PendingPasswordPrompt {
     std::string username;
     std::string password;
     bool is_update = false;
+};
+
+struct QuickSwitchEntry {
+    enum class Kind { OpenTab, Bookmark, History, Navigate };
+    Kind kind = Kind::OpenTab;
+    int tab_id = -1;
+    std::string title;
+    std::string subtitle;
+    std::string url;
+    std::string badge;
 };
 
 class BrowserWindow {
@@ -87,7 +100,9 @@ private:
     GtkWidget* zen_sidebar_nav_ = nullptr;
     GtkWidget* viewport_overlay_ = nullptr;
     GtkWidget* viewport_frame_ = nullptr;
+    GtkWidget* split_paned_ = nullptr;
     GtkWidget* web_stack_ = nullptr;
+    GtkWidget* split_right_box_ = nullptr;
 
     // Native GTK4 Zero-WebKit New Tab Page
     GtkWidget* ntp_view_ = nullptr;
@@ -104,6 +119,7 @@ private:
     GtkWidget* url_entry_top_ = nullptr;
     GtkWidget* btn_bookmark_top_ = nullptr;
     GtkWidget* btn_ram_pill_top_ = nullptr;
+    GtkWidget* btn_split_top_ = nullptr;
     GtkWidget* btn_passwords_top_ = nullptr;
     GtkWidget* btn_shield_top_ = nullptr;
     GtkWidget* btn_eco_top_ = nullptr;
@@ -115,6 +131,7 @@ private:
     GtkWidget* btn_back_zen_ = nullptr;
     GtkWidget* btn_fwd_zen_ = nullptr;
     GtkWidget* btn_reload_zen_ = nullptr;
+    GtkWidget* btn_split_zen_ = nullptr;
     GtkWidget* url_entry_zen_ = nullptr;
     GtkWidget* btn_passwords_zen_ = nullptr;
     GtkWidget* btn_settings_zen_ = nullptr;
@@ -133,6 +150,11 @@ private:
     // Floating overlays
     GtkWidget* find_bar_ = nullptr;
     GtkWidget* find_entry_ = nullptr;
+    GtkWidget* quick_card_ = nullptr;
+    GtkWidget* quick_entry_ = nullptr;
+    GtkWidget* quick_list_box_ = nullptr;
+    std::vector<QuickSwitchEntry> quick_items_;
+    int quick_selected_ = 0;
     GtkWidget* toast_label_ = nullptr;
     guint toast_timer_id_ = 0;
 
@@ -159,10 +181,12 @@ private:
     std::vector<Workspace> workspaces_;
     std::vector<std::unique_ptr<Tab>> tabs_;
     std::vector<ClosedTab> closed_tabs_;
+    std::vector<int> mru_tab_ids_;
 
     int next_tab_id_ = 1;
     int next_process_group_id_ = 1;
     int active_tab_id_ = -1;
+    int split_tab_id_ = -1;
     int active_workspace_id_ = 0;
 
     guint mem_timer_id_ = 0;
@@ -183,13 +207,22 @@ private:
     void build_ui();
     void build_native_newtab_view();
     void build_password_prompt_card();
+    void build_quick_switcher_card();
+    void setup_url_entry_ux(GtkWidget* entry);
     void setup_shortcuts();
     void restore_or_seed_tabs(const std::string& initial_url);
     void save_session_now();
 
-    // Tab management & hibernation
+    // Tab management, Split View & hibernation
     Tab* find_tab(int tab_id);
     Tab* active_tab();
+    Tab* split_tab();
+    bool is_split_active() const { return split_tab_id_ >= 0 && split_tab_id_ != active_tab_id_; }
+    void record_mru(int tab_id);
+    void detach_split_webview();
+    void toggle_split_view(int target_tab_id = -1);
+    void close_split_view();
+    void launch_new_window();
     int count_awake_in_process_group(int group_id, int exclude_tab_id = -1) const;
     void terminate_webview_safely(Tab* tab);
     int create_tab(const std::string& url, bool switch_to = true, bool pinned = false,
@@ -200,6 +233,7 @@ private:
     bool hibernate_tab(int tab_id);
     int hibernate_inactive_tabs(bool include_other_workspaces = true);
     void deep_purge_memory();
+    MemoryPolicyConfig current_memory_policy_config() const;
     void enforce_awake_tab_budget();
     void check_memory_pressure_and_reclaim(const MemorySnapshot& snap);
     void close_tab(int tab_id);
@@ -207,10 +241,15 @@ private:
     void toggle_pin_tab(int tab_id);
     void move_tab_to_workspace(int tab_id, int workspace_id);
     void switch_workspace(int workspace_id);
-    void switch_relative_tab(int delta);
+    void switch_mru_tab(bool reverse = false);
+
+    // Quick Switcher (Ctrl+K)
+    void toggle_quick_switcher(bool show);
+    void refresh_quick_switcher_results(const std::string& query);
+    void render_quick_switcher_rows();
+    void execute_quick_switcher(int index, bool open_in_split);
 
     // Navigation & URL handling
-    std::string resolve_input_to_url(const std::string& raw) const;
     void navigate_active(const std::string& raw_input);
     void load_url_in_tab(Tab* tab, const std::string& url);
     void go_back();

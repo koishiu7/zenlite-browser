@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "../core/memory_policy.hpp"
 #include "../core/storage.hpp"
 #include "../core/tab_model.hpp"
@@ -67,6 +71,32 @@ void test_download_filename_sanitizer() {
     std::cout << "[PASS] test_download_filename_sanitizer\n";
 }
 
+void test_url_resolution_and_labels() {
+    assert(zenlite::resolve_input_to_url("   ", "duckduckgo") == zenlite::kNewTabUrl);
+    assert(zenlite::resolve_input_to_url("https://github.com/koishiu7", "google") == "https://github.com/koishiu7");
+    assert(zenlite::resolve_input_to_url("example.com/docs", "google") == "https://example.com/docs");
+    assert(zenlite::resolve_input_to_url("localhost:3000/api", "google") == "http://localhost:3000/api");
+    assert(zenlite::resolve_input_to_url("127.0.0.1:8080", "google") == "http://127.0.0.1:8080");
+    assert(zenlite::resolve_input_to_url("192.168.1.1", "google") == "http://192.168.1.1");
+    assert(zenlite::resolve_input_to_url("10.0.0.5:8000", "google") == "http://10.0.0.5:8000");
+    assert(zenlite::resolve_input_to_url("172.16.0.10", "google") == "http://172.16.0.10");
+    assert(zenlite::resolve_input_to_url("172.31.255.1:9000", "google") == "http://172.31.255.1:9000");
+    assert(zenlite::resolve_input_to_url("[::1]:5173", "google") == "http://[::1]:5173");
+    assert(zenlite::resolve_input_to_url("myserver:8080/status", "google") == "http://myserver:8080/status");
+    assert(zenlite::resolve_input_to_url("zen browser", "google") == "https://www.google.com/search?q=zen+browser");
+    assert(zenlite::resolve_input_to_url("zen browser", "bing") == "https://www.bing.com/search?q=zen+browser");
+    assert(zenlite::resolve_input_to_url("zen browser", "baidu") == "https://www.baidu.com/s?wd=zen+browser");
+    assert(zenlite::resolve_input_to_url("zen browser", "duckduckgo") == "https://duckduckgo.com/?q=zen+browser");
+
+    // UTF-8 safe label truncation (must never cut inside a multi-byte character)
+    std::string zh = "禅意极速浏览器测试标题";
+    std::string short_zh = zenlite::shorten_label(zh, 4);
+    assert(short_zh == "禅意极速…");
+    assert(zenlite::extract_host_monogram(zenlite::kNewTabUrl, "") == "✦");
+    assert(zenlite::extract_host_monogram("https://www.github.com/a", "GitHub") == "G");
+    std::cout << "[PASS] test_url_resolution_and_labels\n";
+}
+
 void test_ghost_history_stack() {
     zenlite::GhostHistoryStack hs;
     assert(!hs.can_go_back() && !hs.can_go_forward());
@@ -127,6 +157,26 @@ void test_memory_policy_watchdog() {
     assert(std::any_of(dec_t3.actions.begin(), dec_t3.actions.end(),
                        [](const auto& a) { return a.kind == zenlite::PolicyActionKind::StopEngine; }));
 
+    // 3. Linux Extreme preset: browser budget breach triggers Moderate half-reclaim & protects active/download
+    auto lcfg = zenlite::MemoryPolicyConfig::linux_extreme(); // budget 280MB, max 3 live
+    std::vector<zenlite::TabPolicyInput> ltabs = {
+        {1, 0, zenlite::TabLifecycleState::Active, true,  false, false, false, false, false, 1000, 0, 120.0},
+        {2, 0, zenlite::TabLifecycleState::Active, false, false, false, false, false, false, 800,  0, 90.0},
+        {3, 0, zenlite::TabLifecycleState::Active, false, false, false, false, false, false, 900,  0, 90.0},
+        {4, 0, zenlite::TabLifecycleState::Active, false, false, false, false, true,  false, 700,  0, 50.0}, // active download!
+    };
+    zenlite::MemoryPolicySnapshot lsnap{350.0, 55.0, 4000.0, 0.0, false, 1010, 1010};
+    auto dec_lin = zenlite::evaluate_memory_policy(lsnap, ltabs, lcfg);
+    assert(dec_lin.level == zenlite::PressureLevel::Moderate);
+    auto has_lin = [&](zenlite::PolicyActionKind k, int tid) {
+        return std::any_of(dec_lin.actions.begin(), dec_lin.actions.end(), [&](const auto& a) {
+            return a.kind == k && a.tab_id == tid;
+        });
+    };
+    assert(has_lin(zenlite::PolicyActionKind::DiscardTab, 2));  // oldest eligible bg discarded
+    assert(!has_lin(zenlite::PolicyActionKind::DiscardTab, 4)); // active download protected
+    assert(!has_lin(zenlite::PolicyActionKind::DiscardTab, 1)); // active tab protected
+
     std::cout << "[PASS] test_memory_policy_watchdog\n";
 }
 
@@ -169,8 +219,10 @@ void test_password_vault_and_master_password() {
     {
         zenlite::PasswordVault v(tmp.string());
         assert(!v.is_locked());
-        v.save_or_update("https://GitHub.com/login", "octocat", "p@ss\tword\\123");
-        v.add_never_save("https://bank.example/signin");
+        assert(!v.has_credentials_for_origin("https://github.com"));
+        assert(v.save_or_update("https://GitHub.com/login", "octocat", "p@ss\tword\\123"));
+        assert(v.has_credentials_for_origin("https://github.com/any/path"));
+        assert(v.add_never_save("https://bank.example/signin"));
         assert(v.check_status("https://github.com", "octocat", "p@ss\tword\\123") == 0);
         assert(v.check_status("https://github.com", "octocat", "newpass") == 2);
         assert(v.is_never_save("https://bank.example/other"));
@@ -224,6 +276,7 @@ void test_password_vault_and_master_password() {
 int main() {
     test_json_parser();
     test_download_filename_sanitizer();
+    test_url_resolution_and_labels();
     test_ghost_history_stack();
     test_memory_policy_watchdog();
     test_atomic_storage();

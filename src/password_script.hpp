@@ -157,8 +157,8 @@ inline constexpr const char* kPasswordManagerScript = R"JS(
 })();
 )JS";
 
-// Ultra-lightweight memory-saver user script (runs in "zenlite_eco_world"):
-// 1. Marks initial and SPA-inserted images lazy & async-decoded to prevent eager bitmap RAM spikes.
+// Ultra-lightweight zero-MutationObserver memory-saver user script (runs in "zenlite_eco_world"):
+// 1. Marks initial images lazy & async-decoded in a single pass (avoids continuous SPA DOM observer overhead).
 // 2. Limits video preload buffers to metadata unless actively playing.
 // 3. Pauses hidden muted video elements when a tab loses visibility to save decoder RAM/CPU.
 inline constexpr const char* kMemorySaverScript = R"JS(
@@ -166,64 +166,24 @@ inline constexpr const char* kMemorySaverScript = R"JS(
   if (window.__zenliteMemInit) return;
   window.__zenliteMemInit = true;
 
-  function tuneImg(img) {
-    if (!img || img.nodeType !== 1) return;
-    if (!img.hasAttribute('loading')) img.setAttribute('loading', 'lazy');
-    if (!img.hasAttribute('decoding')) img.setAttribute('decoding', 'async');
-  }
-
-  function tuneVideo(v) {
-    if (!v || v.nodeType !== 1) return;
-    if (v.paused && !v.autoplay && (!v.preload || v.preload === 'auto')) {
-      v.preload = 'metadata';
+  function applyOneShot() {
+    var imgs = document.getElementsByTagName('img');
+    for (var i = 0; i < imgs.length; i++) {
+      if (!imgs[i].hasAttribute('loading')) imgs[i].setAttribute('loading', 'lazy');
+      if (!imgs[i].hasAttribute('decoding')) imgs[i].setAttribute('decoding', 'async');
     }
-  }
-
-  function applyLazy(root) {
-    var scope = root || document;
-    if (!scope.getElementsByTagName) return;
-    var imgs = scope.getElementsByTagName('img');
-    for (var i = 0; i < imgs.length; i++) tuneImg(imgs[i]);
-    var vids = scope.getElementsByTagName('video');
-    for (var j = 0; j < vids.length; j++) tuneVideo(vids[j]);
+    var vids = document.getElementsByTagName('video');
+    for (var j = 0; j < vids.length; j++) {
+      if (vids[j].paused && !vids[j].autoplay && (!vids[j].preload || vids[j].preload === 'auto')) {
+        vids[j].preload = 'metadata';
+      }
+    }
   }
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function() { applyLazy(document); }, { once: true });
+    document.addEventListener('DOMContentLoaded', applyOneShot, { once: true });
   } else {
-    applyLazy(document);
-  }
-
-  // Handle SPA / infinite-scroll DOM insertions with low-overhead batching
-  var pendingNodes = [];
-  var flushTimer = null;
-  function flushPending() {
-    flushTimer = null;
-    var batch = pendingNodes;
-    pendingNodes = [];
-    for (var i = 0; i < batch.length; i++) {
-      var n = batch[i];
-      if (!n || n.nodeType !== 1) continue;
-      if (n.tagName === 'IMG') tuneImg(n);
-      else if (n.tagName === 'VIDEO') tuneVideo(n);
-      else applyLazy(n);
-    }
-  }
-
-  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-    var obs = new MutationObserver(function(muts) {
-      if (pendingNodes.length > 200) return;
-      for (var i = 0; i < muts.length; i++) {
-        var added = muts[i].addedNodes;
-        for (var j = 0; j < added.length; j++) {
-          if (added[j].nodeType === 1) pendingNodes.push(added[j]);
-        }
-      }
-      if (pendingNodes.length && !flushTimer) {
-        flushTimer = setTimeout(flushPending, 250);
-      }
-    });
-    obs.observe(document.documentElement, { childList: true, subtree: true });
+    applyOneShot();
   }
 
   document.addEventListener('visibilitychange', function() {

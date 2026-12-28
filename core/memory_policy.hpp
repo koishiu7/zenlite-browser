@@ -57,6 +57,16 @@ struct MemoryPolicyConfig {
     static MemoryPolicyConfig windows_relaxed() {
         return {1400.0, 0, 300, 1800, 0, false, true};
     }
+
+    static MemoryPolicyConfig linux_extreme() {
+        return {280.0, 3, 120, 0, 0, true, true};
+    }
+    static MemoryPolicyConfig linux_balanced() {
+        return {520.0, 5, 300, 0, 0, true, true};
+    }
+    static MemoryPolicyConfig linux_relaxed() {
+        return {900.0, 0, 600, 0, 0, false, true};
+    }
 };
 
 enum class PolicyActionKind {

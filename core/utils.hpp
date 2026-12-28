@@ -35,6 +35,36 @@ inline std::string url_encode(const std::string& s) {
     return out;
 }
 
+inline bool is_private_172_ipv4(const std::string& s) {
+    if (s.rfind("172.", 0) != 0 || s.size() < 7) return false;
+    size_t dot = s.find('.', 4);
+    if (dot == std::string::npos || dot == 4 || dot - 4 > 2) return false;
+    int octet = 0;
+    for (size_t i = 4; i < dot; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+        octet = octet * 10 + (s[i] - '0');
+    }
+    return octet >= 16 && octet <= 31;
+}
+
+inline bool looks_like_host_port(const std::string& s) {
+    size_t slash = s.find('/');
+    std::string authority = (slash == std::string::npos) ? s : s.substr(0, slash);
+    size_t colon = authority.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 >= authority.size()) return false;
+    std::string host = authority.substr(0, colon);
+    std::string port = authority.substr(colon + 1);
+    if (port.size() > 5) return false;
+    for (char c : port) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    }
+    if (host.front() == '[' && host.back() == ']') return host.size() > 2;
+    for (unsigned char c : host) {
+        if (!(std::isalnum(c) || c == '-' || c == '.')) return false;
+    }
+    return true;
+}
+
 inline std::string resolve_input_to_url(const std::string& raw, const std::string& search_engine) {
     size_t start = raw.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return kNewTabUrl;
@@ -47,7 +77,13 @@ inline std::string resolve_input_to_url(const std::string& raw, const std::strin
     }
 
     bool has_space = s.find(' ') != std::string::npos;
-    bool looks_local = (s.rfind("localhost", 0) == 0 || s.rfind("127.", 0) == 0 || s.rfind("192.168.", 0) == 0);
+    bool looks_local = (s.rfind("localhost", 0) == 0 ||
+                        s.rfind("127.", 0) == 0 ||
+                        s.rfind("192.168.", 0) == 0 ||
+                        s.rfind("10.", 0) == 0 ||
+                        s.rfind("[::1]", 0) == 0 ||
+                        is_private_172_ipv4(s) ||
+                        looks_like_host_port(s));
     bool has_dot = s.find('.') != std::string::npos;
 
     if (!has_space && looks_local) return "http://" + s;

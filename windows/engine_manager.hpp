@@ -10,7 +10,9 @@
 
 #include "../core/storage.hpp"
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +52,7 @@ public:
     void set_on_engine_exited(std::function<void()> cb) { on_engine_exited_ = std::move(cb); }
 
 private:
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::wstring user_data_folder_;
     Microsoft::WRL::ComPtr<ICoreWebView2Environment> env_;
     EventRegistrationToken exited_token_{};

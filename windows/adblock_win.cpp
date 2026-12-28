@@ -106,6 +106,8 @@ void AdBlockWin::attach_to_webview(ICoreWebView2Environment* env,
                                    bool /*eco_mode*/) const {
     if (!env || !webview) return;
 
+    enabled_flag_->store(enabled, std::memory_order_relaxed);
+
     // L1: Built-in Edge Tracking Prevention (STRICT) runs natively in C++ network thread (zero IPC!)
     ComPtr<ICoreWebView2_13> wv13;
     if (SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&wv13)))) {
@@ -123,19 +125,23 @@ void AdBlockWin::attach_to_webview(ICoreWebView2Environment* env,
     // One-shot cosmetic hiding + lazy media script (no continuous MutationObserver)
     webview->AddScriptToExecuteOnDocumentCreated(kWinEcoAndCosmeticScript, nullptr);
 
-    if (!enabled) return;
-
-    // L2: Fast 12-domain display-ad filter (1 wildcard per domain -> 10x fewer COM IPC calls!)
+    // L2: Fast 12-domain display-ad filter (1 wildcard per domain -> 10x fewer COM IPC calls!).
+    // Registered unconditionally and gated by shared enabled_flag_ so live toggles apply
+    // immediately to already-open tabs as well as newly created tabs.
     for (const auto& dom : domains_) {
         std::wstring pat = L"*://*" + dom + L"/*";
         webview->AddWebResourceRequestedFilter(pat.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     }
 
     ComPtr<ICoreWebView2Environment> env_ref(env);
+    auto flag = enabled_flag_;
     EventRegistrationToken tok{};
     webview->add_WebResourceRequested(
         Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-            [env_ref](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+            [env_ref, flag](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                if (!flag->load(std::memory_order_relaxed)) {
+                    return S_OK;
+                }
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                 args->get_ResourceContext(&ctx);
                 if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) {

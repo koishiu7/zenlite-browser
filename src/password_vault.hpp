@@ -33,6 +33,7 @@ public:
     bool unlock_with_master_password(const std::string& master_password);
     bool set_master_password(const std::string& master_password);
 
+    bool has_credentials_for_origin(const std::string& origin) const;
     std::vector<Credential> find_by_origin(const std::string& origin) const;
     const std::vector<Credential>& all() const { return credentials_; }
     const std::vector<std::string>& never_save_origins() const { return never_save_; }
@@ -40,12 +41,12 @@ public:
     // Returns: 0 = already identical (or locked), 1 = newly added, 2 = updated existing password
     int check_status(const std::string& origin, const std::string& username, const std::string& password) const;
 
-    void save_or_update(const std::string& origin, const std::string& username, const std::string& password);
+    bool save_or_update(const std::string& origin, const std::string& username, const std::string& password);
     bool remove(const std::string& origin, const std::string& username);
 
     bool is_never_save(const std::string& origin) const;
-    void add_never_save(const std::string& origin);
-    void remove_never_save(const std::string& origin);
+    bool add_never_save(const std::string& origin);
+    bool remove_never_save(const std::string& origin);
 
     static std::string normalize_origin(const std::string& url_or_origin);
 

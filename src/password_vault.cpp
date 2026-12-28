@@ -55,6 +55,15 @@ bool write_file_0600_atomic(const std::string& path, const void* data, size_t le
         return false;
     }
     chmod(path.c_str(), 0600);
+    // Best-effort fsync of parent directory for crash durability
+    fs::path parent = fs::path(path).parent_path();
+    if (!parent.empty()) {
+        int dfd = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            fsync(dfd);
+            close(dfd);
+        }
+    }
     return true;
 }
 
@@ -450,6 +459,16 @@ bool PasswordVault::save() const {
     return write_file_0600_atomic(vault_path_, blob.data(), blob.size());
 }
 
+bool PasswordVault::has_credentials_for_origin(const std::string& origin) const {
+    if (locked_) return false;
+    std::string norm = normalize_origin(origin);
+    if (norm.empty()) return false;
+    for (const auto& c : credentials_) {
+        if (c.origin == norm) return true;
+    }
+    return false;
+}
+
 std::vector<Credential> PasswordVault::find_by_origin(const std::string& origin) const {
     std::vector<Credential> out;
     if (locked_) return out;
@@ -477,13 +496,13 @@ int PasswordVault::check_status(const std::string& origin, const std::string& us
     return 1;
 }
 
-void PasswordVault::save_or_update(const std::string& origin, const std::string& username,
+bool PasswordVault::save_or_update(const std::string& origin, const std::string& username,
                                    const std::string& password) {
-    if (locked_) return;
+    if (locked_) return false;
     std::string norm = normalize_origin(origin);
-    if (norm.empty() || password.empty()) return;
+    if (norm.empty() || password.empty()) return false;
 
-    remove_never_save(norm);
+    never_save_.erase(std::remove(never_save_.begin(), never_save_.end(), norm), never_save_.end());
 
     long long now = static_cast<long long>(std::time(nullptr));
     for (auto& c : credentials_) {
@@ -491,13 +510,12 @@ void PasswordVault::save_or_update(const std::string& origin, const std::string&
             cleanse_string(c.password);
             c.password = password;
             c.updated_at = now;
-            save();
-            return;
+            return save();
         }
     }
 
     credentials_.push_back({norm, username, password, now});
-    save();
+    return save();
 }
 
 bool PasswordVault::remove(const std::string& origin, const std::string& username) {
@@ -513,8 +531,7 @@ bool PasswordVault::remove(const std::string& origin, const std::string& usernam
         [&](const Credential& c) { return c.origin == norm && c.username == username; }),
         credentials_.end());
     if (credentials_.size() != before) {
-        save();
-        return true;
+        return save();
     }
     return false;
 }
@@ -525,20 +542,22 @@ bool PasswordVault::is_never_save(const std::string& origin) const {
     return std::find(never_save_.begin(), never_save_.end(), norm) != never_save_.end();
 }
 
-void PasswordVault::add_never_save(const std::string& origin) {
-    if (locked_) return;
+bool PasswordVault::add_never_save(const std::string& origin) {
+    if (locked_) return false;
     std::string norm = normalize_origin(origin);
-    if (norm.empty() || is_never_save(norm)) return;
+    if (norm.empty()) return false;
+    if (is_never_save(norm)) return true;
     never_save_.push_back(norm);
-    save();
+    return save();
 }
 
-void PasswordVault::remove_never_save(const std::string& origin) {
-    if (locked_) return;
+bool PasswordVault::remove_never_save(const std::string& origin) {
+    if (locked_) return false;
     std::string norm = normalize_origin(origin);
     auto before = never_save_.size();
     never_save_.erase(std::remove(never_save_.begin(), never_save_.end(), norm), never_save_.end());
-    if (never_save_.size() != before) save();
+    if (never_save_.size() != before) return save();
+    return false;
 }
 
 } // namespace zenlite
