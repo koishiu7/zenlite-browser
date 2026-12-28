@@ -10,6 +10,7 @@
 #include <sstream>
 #include <unordered_set>
 #include <unistd.h>
+#include <vector>
 
 namespace zenlite {
 
@@ -62,6 +63,47 @@ bool read_proc_mem(pid_t pid, uint64_t& pss_kb, uint64_t& rss_kb) {
     return false;
 }
 
+void read_system_meminfo(uint64_t& total_kb, uint64_t& available_kb) {
+    total_kb = 0;
+    available_kb = 0;
+
+    std::ifstream f("/proc/meminfo");
+    if (!f.is_open()) return;
+
+    uint64_t mem_free = 0;
+    uint64_t buffers = 0;
+    uint64_t cached = 0;
+    bool got_avail = false;
+
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) {
+            std::istringstream iss(line.substr(9));
+            iss >> total_kb;
+        } else if (line.rfind("MemAvailable:", 0) == 0) {
+            std::istringstream iss(line.substr(13));
+            iss >> available_kb;
+            got_avail = true;
+        } else if (line.rfind("MemFree:", 0) == 0) {
+            std::istringstream iss(line.substr(8));
+            iss >> mem_free;
+        } else if (line.rfind("Buffers:", 0) == 0) {
+            std::istringstream iss(line.substr(8));
+            iss >> buffers;
+        } else if (line.rfind("Cached:", 0) == 0) {
+            std::istringstream iss(line.substr(7));
+            iss >> cached;
+        }
+        if (total_kb > 0 && got_avail) {
+            return;
+        }
+    }
+
+    if (!got_avail) {
+        available_kb = mem_free + buffers + cached;
+    }
+}
+
 void collect_children(pid_t parent_pid, std::vector<pid_t>& out) {
     std::string task_dir = "/proc/" + std::to_string(parent_pid) + "/task";
     DIR* dir = opendir(task_dir.c_str());
@@ -89,6 +131,7 @@ MemorySnapshot sample_memory_usage() {
     pid_t self_pid = getpid();
 
     read_proc_mem(self_pid, snap.ui_pss_kb, snap.ui_rss_kb);
+    read_system_meminfo(snap.sys_total_kb, snap.sys_available_kb);
 
     std::unordered_set<pid_t> visited;
     std::queue<pid_t> q;

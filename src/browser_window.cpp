@@ -2,6 +2,7 @@
 #include "adblock_rules.hpp"
 #include "password_script.hpp"
 #include "theme_css.hpp"
+#include "utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <openssl/crypto.h>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -23,147 +26,16 @@ constexpr const char* kNewTabUrl = "zenlite://newtab";
 constexpr const char* kPwdWorld = "zenlite_pwd_world";
 constexpr const char* kEcoWorld = "zenlite_eco_world";
 
-std::string to_lower_ascii(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-std::string url_encode(const std::string& s) {
-    static const char hex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(s.size() * 2);
-    for (unsigned char c : s) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            out.push_back(static_cast<char>(c));
-        } else if (c == ' ') {
-            out.push_back('+');
-        } else {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0xF]);
-            out.push_back(hex[c & 0xF]);
-        }
-    }
-    return out;
-}
-
-// Safe JSON string escaping for injecting credentials into isolated script world
-std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    out.push_back('"');
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
-// Minimal, zero-dependency JSON string field extractor for flat bridge objects
-std::string extract_json_string(const std::string& json, const std::string& key) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return "";
-    pos++;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
-    if (pos >= json.size() || json[pos] != '"') return "";
-    pos++;
-
-    std::string out;
-    while (pos < json.size()) {
-        char c = json[pos++];
-        if (c == '"') break;
-        if (c == '\\' && pos < json.size()) {
-            char esc = json[pos++];
-            switch (esc) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u':
-                    if (pos + 4 <= json.size()) {
-                        unsigned int cp = 0;
-                        std::sscanf(json.substr(pos, 4).c_str(), "%x", &cp);
-                        pos += 4;
-                        if (cp < 0x80) {
-                            out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        }
-                    }
-                    break;
-                default:
-                    out.push_back(esc);
-                    break;
-            }
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
-std::string extract_host_monogram(const std::string& url, const std::string& title) {
-    if (url == kNewTabUrl) return "✦";
-    auto pos = url.find("://");
-    std::string host = (pos != std::string::npos) ? url.substr(pos + 3) : url;
-    auto slash = host.find('/');
-    if (slash != std::string::npos) host = host.substr(0, slash);
-    if (host.rfind("www.", 0) == 0) host = host.substr(4);
-    if (!host.empty()) {
-        return std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(host[0]))));
-    }
-    if (!title.empty()) return title.substr(0, 1);
-    return "🌐";
-}
-
-std::string shorten_label(const std::string& s, size_t max_chars) {
-    if (s.size() <= max_chars) return s;
-    size_t i = 0;
-    size_t count = 0;
-    while (i < s.size() && count < max_chars) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t step = 1;
-        if ((c & 0xE0) == 0xC0) step = 2;
-        else if ((c & 0xF0) == 0xE0) step = 3;
-        else if ((c & 0xF8) == 0xF0) step = 4;
-        if (i + step > s.size()) break;
-        i += step;
-        count++;
-    }
-    return s.substr(0, i) + "…";
-}
+struct AsyncCallbackGuard {
+    std::shared_ptr<bool> alive;
+    BrowserWindow* self;
+};
 
 } // namespace
 
 BrowserWindow::BrowserWindow(GtkApplication* app, const std::string& initial_url)
-    : app_(app),
+    : cancellable_(g_cancellable_new()),
+      app_(app),
       vault_(storage_.data_dir()) {
     config_ = storage_.load_config();
     bookmarks_ = storage_.load_bookmarks();
@@ -196,17 +68,34 @@ BrowserWindow::BrowserWindow(GtkApplication* app, const std::string& initial_url
 }
 
 BrowserWindow::~BrowserWindow() {
+    *alive_ = false;
+    if (cancellable_) {
+        g_cancellable_cancel(cancellable_);
+        g_object_unref(cancellable_);
+        cancellable_ = nullptr;
+    }
+
     save_session_now();
 
     if (mem_timer_id_) g_source_remove(mem_timer_id_);
     if (idle_sleep_timer_id_) g_source_remove(idle_sleep_timer_id_);
     if (clock_timer_id_) g_source_remove(clock_timer_id_);
     if (toast_timer_id_) g_source_remove(toast_timer_id_);
+    if (purge_refresh_timer_id_) g_source_remove(purge_refresh_timer_id_);
+    if (clipboard_clear_timer_id_) g_source_remove(clipboard_clear_timer_id_);
+    if (sidebar_rebuild_idle_id_) g_source_remove(sidebar_rebuild_idle_id_);
+
+    if (!pending_pwd_.password.empty()) {
+        OPENSSL_cleanse(pending_pwd_.password.data(), pending_pwd_.password.size());
+        pending_pwd_.password.clear();
+    }
 
     for (auto& t : tabs_) {
         if (t->favicon) g_object_unref(t->favicon);
+        if (t->session_state) g_bytes_unref(t->session_state);
     }
     if (adblock_filter_) webkit_user_content_filter_unref(adblock_filter_);
+    if (custom_adblock_filter_) webkit_user_content_filter_unref(custom_adblock_filter_);
     if (eco_filter_) webkit_user_content_filter_unref(eco_filter_);
     if (filter_store_) g_object_unref(filter_store_);
     if (content_manager_) g_object_unref(content_manager_);
@@ -323,43 +212,94 @@ void BrowserWindow::init_content_filters() {
 
     GBytes* ad_bytes = g_bytes_new_static(kAdblockRulesJson, std::strlen(kAdblockRulesJson));
     webkit_user_content_filter_store_save(
-        filter_store_, "zenlite-adblock-v2", ad_bytes, nullptr,
-        &BrowserWindow::on_adblock_filter_saved, this);
+        filter_store_, "zenlite-adblock-v3", ad_bytes, cancellable_,
+        &BrowserWindow::on_adblock_filter_saved, new AsyncCallbackGuard{alive_, this});
     g_bytes_unref(ad_bytes);
 
     GBytes* eco_bytes = g_bytes_new_static(kEcoRulesJson, std::strlen(kEcoRulesJson));
     webkit_user_content_filter_store_save(
-        filter_store_, "zenlite-eco-v2", eco_bytes, nullptr,
-        &BrowserWindow::on_eco_filter_saved, this);
+        filter_store_, "zenlite-eco-v2", eco_bytes, cancellable_,
+        &BrowserWindow::on_eco_filter_saved, new AsyncCallbackGuard{alive_, this});
     g_bytes_unref(eco_bytes);
+
+    // Optional user-supplied WebKit Content Blocker JSON rules at ~/.config/zenlite/adblock_custom.json
+    std::string custom_path = storage_.config_dir() + "/adblock_custom.json";
+    std::ifstream cf(custom_path);
+    if (cf.is_open()) {
+        std::string json((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+        if (!json.empty()) {
+            GBytes* custom_bytes = g_bytes_new(json.data(), json.size());
+            webkit_user_content_filter_store_save(
+                filter_store_, "zenlite-custom-v1", custom_bytes, cancellable_,
+                &BrowserWindow::on_custom_adblock_filter_saved, new AsyncCallbackGuard{alive_, this});
+            g_bytes_unref(custom_bytes);
+        }
+    }
 }
 
 void BrowserWindow::on_adblock_filter_saved(GObject* source, GAsyncResult* res, gpointer user_data) {
-    auto* self = static_cast<BrowserWindow*>(user_data);
+    std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(user_data));
     GError* err = nullptr;
     WebKitUserContentFilter* filter =
         webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source), res, &err);
     if (err) {
-        g_warning("ZenLite adblock filter compile failed: %s", err->message);
+        if (!g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_warning("ZenLite adblock filter compile failed: %s", err->message);
+        }
         g_error_free(err);
         return;
     }
+    if (!*guard->alive) {
+        webkit_user_content_filter_unref(filter);
+        return;
+    }
+    auto* self = guard->self;
     self->adblock_filter_ = filter;
     if (self->config_.adblock_enabled && self->content_manager_) {
         webkit_user_content_manager_add_filter(self->content_manager_, filter);
     }
 }
 
-void BrowserWindow::on_eco_filter_saved(GObject* source, GAsyncResult* res, gpointer user_data) {
-    auto* self = static_cast<BrowserWindow*>(user_data);
+void BrowserWindow::on_custom_adblock_filter_saved(GObject* source, GAsyncResult* res, gpointer user_data) {
+    std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(user_data));
     GError* err = nullptr;
     WebKitUserContentFilter* filter =
         webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source), res, &err);
     if (err) {
-        g_warning("ZenLite eco filter compile failed: %s", err->message);
+        if (!g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_warning("ZenLite custom adblock filter compile failed: %s", err->message);
+        }
         g_error_free(err);
         return;
     }
+    if (!*guard->alive) {
+        webkit_user_content_filter_unref(filter);
+        return;
+    }
+    auto* self = guard->self;
+    self->custom_adblock_filter_ = filter;
+    if (self->config_.adblock_enabled && self->content_manager_) {
+        webkit_user_content_manager_add_filter(self->content_manager_, filter);
+    }
+}
+
+void BrowserWindow::on_eco_filter_saved(GObject* source, GAsyncResult* res, gpointer user_data) {
+    std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(user_data));
+    GError* err = nullptr;
+    WebKitUserContentFilter* filter =
+        webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source), res, &err);
+    if (err) {
+        if (!g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_warning("ZenLite eco filter compile failed: %s", err->message);
+        }
+        g_error_free(err);
+        return;
+    }
+    if (!*guard->alive) {
+        webkit_user_content_filter_unref(filter);
+        return;
+    }
+    auto* self = guard->self;
     self->eco_filter_ = filter;
     if (self->config_.eco_mode && self->content_manager_) {
         webkit_user_content_manager_add_filter(self->content_manager_, filter);
@@ -370,12 +310,15 @@ void BrowserWindow::apply_memory_profile() {
     if (config_.memory_profile == MemoryProfile::Extreme) {
         config_.max_awake_tabs = 3;
         config_.idle_sleep_seconds = 120;
+        config_.pss_limit_mb = 280;
     } else if (config_.memory_profile == MemoryProfile::Balanced) {
         config_.max_awake_tabs = 5;
         config_.idle_sleep_seconds = 300;
+        config_.pss_limit_mb = 520;
     } else {
         config_.max_awake_tabs = 0;
         config_.idle_sleep_seconds = 600;
+        config_.pss_limit_mb = 900;
     }
     storage_.save_config(config_);
     enforce_awake_tab_budget();
@@ -409,6 +352,13 @@ void BrowserWindow::apply_webkit_settings() {
             webkit_user_content_manager_add_filter(content_manager_, adblock_filter_);
         } else {
             webkit_user_content_manager_remove_filter(content_manager_, adblock_filter_);
+        }
+    }
+    if (content_manager_ && custom_adblock_filter_) {
+        if (config_.adblock_enabled) {
+            webkit_user_content_manager_add_filter(content_manager_, custom_adblock_filter_);
+        } else {
+            webkit_user_content_manager_remove_filter(content_manager_, custom_adblock_filter_);
         }
     }
 }
@@ -801,8 +751,15 @@ void BrowserWindow::build_ui() {
         gtk_entry_set_placeholder_text(GTK_ENTRY(url_entry_zen_), "搜索或输入网址...");
         g_signal_connect(url_entry_zen_, "activate", G_CALLBACK(+[](GtkEntry* entry, gpointer ud) {
             auto* self = static_cast<BrowserWindow*>(ud);
+            if (self->suggest_popover_) gtk_popover_popdown(GTK_POPOVER(self->suggest_popover_));
             const char* txt = gtk_editable_get_text(GTK_EDITABLE(entry));
             self->navigate_active(txt ? txt : "");
+        }), this);
+        g_signal_connect(url_entry_zen_, "changed", G_CALLBACK(+[](GtkEditable* ed, gpointer ud) {
+            auto* self = static_cast<BrowserWindow*>(ud);
+            if (self->updating_url_entry_) return;
+            const char* txt = gtk_editable_get_text(ed);
+            self->update_suggestions(GTK_WIDGET(ed), txt ? txt : "");
         }), this);
         gtk_box_append(GTK_BOX(zen_omni_wrap), url_entry_zen_);
 
@@ -994,9 +951,11 @@ void BrowserWindow::restore_or_seed_tabs(const std::string& initial_url) {
         auto saved = storage_.load_session();
         if (!saved.empty()) {
             int active_id = -1;
+            int max_ws = static_cast<int>(workspaces_.size()) - 1;
             for (const auto& st : saved) {
+                int safe_ws = (st.workspace_id >= 0 && st.workspace_id <= max_ws) ? st.workspace_id : 0;
                 // Restore ALL tabs in hibernated (0 MB) state first!
-                int id = create_tab(st.url, false, st.pinned, st.workspace_id, nullptr, st.title);
+                int id = create_tab(st.url, false, st.pinned, safe_ws, nullptr, st.title);
                 if (st.active) active_id = id;
             }
             if (active_id < 0 && !tabs_.empty()) active_id = tabs_.back()->id;
@@ -1143,14 +1102,17 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
 
     if (keyval >= GDK_KEY_1 && keyval <= GDK_KEY_9) {
         int idx = static_cast<int>(keyval - GDK_KEY_1);
-        int seen = 0;
+        // Match visual sidebar order: pinned Essentials first, then current workspace tabs
+        std::vector<int> ordered;
         for (auto& t : self->tabs_) {
-            if (!t->pinned && t->workspace_id != self->active_workspace_id_) continue;
-            if (seen == idx) {
-                self->activate_tab(t->id);
-                return TRUE;
-            }
-            seen++;
+            if (t->pinned) ordered.push_back(t->id);
+        }
+        for (auto& t : self->tabs_) {
+            if (!t->pinned && t->workspace_id == self->active_workspace_id_) ordered.push_back(t->id);
+        }
+        if (idx >= 0 && idx < static_cast<int>(ordered.size())) {
+            self->activate_tab(ordered[static_cast<size_t>(idx)]);
+            return TRUE;
         }
     }
 
@@ -1166,6 +1128,29 @@ Tab* BrowserWindow::find_tab(int tab_id) {
 
 Tab* BrowserWindow::active_tab() {
     return find_tab(active_tab_id_);
+}
+
+int BrowserWindow::count_awake_in_process_group(int group_id, int exclude_tab_id) const {
+    if (group_id <= 0) return 0;
+    int count = 0;
+    for (const auto& t : tabs_) {
+        if (t->id != exclude_tab_id && t->webview && t->process_group_id == group_id) {
+            count++;
+        }
+    }
+    return count;
+}
+
+void BrowserWindow::terminate_webview_safely(Tab* tab) {
+    if (!tab || !tab->webview) return;
+    // Only terminate the WebKitWebProcess when no other awake sibling tab shares it
+    // (e.g. target="_blank" / window.open tabs spawned via related-view).
+    if (count_awake_in_process_group(tab->process_group_id, tab->id) == 0) {
+        webkit_web_view_terminate_web_process(WEBKIT_WEB_VIEW(tab->webview));
+    }
+    gtk_stack_remove(GTK_STACK(web_stack_), tab->webview);
+    tab->webview = nullptr;
+    tab->process_group_id = 0;
 }
 
 int BrowserWindow::create_tab(const std::string& url, bool switch_to, bool pinned,
@@ -1216,6 +1201,11 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
 
     WebKitWebView* wv = nullptr;
     if (related_view) {
+        int src_tid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(related_view), "zen-tab-id"));
+        Tab* src_tab = find_tab(src_tid);
+        tab->process_group_id = (src_tab && src_tab->process_group_id > 0)
+                                    ? src_tab->process_group_id
+                                    : next_process_group_id_++;
         wv = WEBKIT_WEB_VIEW(g_object_new(
             WEBKIT_TYPE_WEB_VIEW,
             "related-view", related_view,
@@ -1223,6 +1213,7 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
             "user-content-manager", content_manager_,
             nullptr));
     } else {
+        tab->process_group_id = next_process_group_id_++;
         wv = WEBKIT_WEB_VIEW(g_object_new(
             WEBKIT_TYPE_WEB_VIEW,
             "web-context", web_context_,
@@ -1267,7 +1258,7 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
         const char* title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(obj));
         if (title && title[0] != '\0') {
             t->title = title;
-            self->rebuild_sidebar_tabs();
+            self->schedule_sidebar_rebuild();
             if (tid == self->active_tab_id_) {
                 gtk_window_set_title(GTK_WINDOW(self->window_), (t->title + " — ZenLite").c_str());
             }
@@ -1298,7 +1289,7 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
         Tab* t = self->find_tab(tid);
         if (!t) return;
         t->is_playing_audio = webkit_web_view_is_playing_audio(WEBKIT_WEB_VIEW(obj));
-        self->rebuild_sidebar_tabs();
+        self->schedule_sidebar_rebuild();
     }), this);
 
     g_signal_connect(wv, "notify::favicon", G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer ud) {
@@ -1312,7 +1303,7 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
             t->favicon = nullptr;
         }
         if (tex) t->favicon = GDK_TEXTURE(g_object_ref(tex));
-        self->rebuild_sidebar_tabs();
+        self->schedule_sidebar_rebuild();
     }), this);
 
     g_signal_connect(wv, "load-changed", G_CALLBACK(+[](WebKitWebView* view, WebKitLoadEvent ev, gpointer ud) {
@@ -1360,7 +1351,27 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
     }), this);
 
     if (!related_view) {
-        load_url_in_tab(tab, tab->url);
+        if (tab->session_state) {
+            // Lossless hibernation wake: restore full Back/Forward navigation history!
+            WebKitWebViewSessionState* st = webkit_web_view_session_state_new(tab->session_state);
+            g_bytes_unref(tab->session_state);
+            tab->session_state = nullptr;
+            if (st) {
+                webkit_web_view_restore_session_state(wv, st);
+                webkit_web_view_session_state_unref(st);
+                WebKitBackForwardList* bfl = webkit_web_view_get_back_forward_list(wv);
+                WebKitBackForwardListItem* cur = bfl ? webkit_back_forward_list_get_current_item(bfl) : nullptr;
+                if (cur) {
+                    webkit_web_view_go_to_back_forward_list_item(wv, cur);
+                } else {
+                    load_url_in_tab(tab, tab->url);
+                }
+            } else {
+                load_url_in_tab(tab, tab->url);
+            }
+        } else {
+            load_url_in_tab(tab, tab->url);
+        }
     }
 }
 
@@ -1415,9 +1426,18 @@ bool BrowserWindow::hibernate_tab(int tab_id) {
     if (uri && uri[0] != '\0' && std::string(uri) != "about:blank") t->url = uri;
     if (title && title[0] != '\0') t->title = title;
 
-    webkit_web_view_terminate_web_process(WEBKIT_WEB_VIEW(t->webview));
-    gtk_stack_remove(GTK_STACK(web_stack_), t->webview);
-    t->webview = nullptr;
+    // Serialize Back/Forward history (~1-4 KB) before destroying WebView & WebProcess
+    if (t->session_state) {
+        g_bytes_unref(t->session_state);
+        t->session_state = nullptr;
+    }
+    WebKitWebViewSessionState* st = webkit_web_view_get_session_state(WEBKIT_WEB_VIEW(t->webview));
+    if (st) {
+        t->session_state = webkit_web_view_session_state_serialize(st);
+        webkit_web_view_session_state_unref(st);
+    }
+
+    terminate_webview_safely(t);
     t->hibernated = true;
     t->is_loading = false;
     t->is_playing_audio = false;
@@ -1457,10 +1477,62 @@ void BrowserWindow::deep_purge_memory() {
     show_toast(slept > 0 ? ("⚡ 已休眠 " + std::to_string(slept) + " 个后台标签并清空内存缓存")
                          : "⚡ 已清空内存缓存并归还系统堆页");
 
-    g_timeout_add(450, +[](gpointer ud) -> gboolean {
-        static_cast<BrowserWindow*>(ud)->update_memory_hud();
+    if (purge_refresh_timer_id_) g_source_remove(purge_refresh_timer_id_);
+    purge_refresh_timer_id_ = g_timeout_add(450, +[](gpointer ud) -> gboolean {
+        auto* self = static_cast<BrowserWindow*>(ud);
+        self->purge_refresh_timer_id_ = 0;
+        self->update_memory_hud();
         return G_SOURCE_REMOVE;
     }, this);
+}
+
+void BrowserWindow::check_memory_pressure_and_reclaim(const MemorySnapshot& snap) {
+    std::time_t now = std::time(nullptr);
+    if (now - last_auto_reclaim_ < 20) return;
+
+    double pss_mb = snap.total_pss_mb();
+    bool pss_over = (config_.pss_limit_mb > 0 && pss_mb > static_cast<double>(config_.pss_limit_mb));
+    bool sys_pressure = config_.sys_oom_guard && snap.sys_total_kb > 0 &&
+                        (snap.sys_used_percent() >= 88.0 || snap.sys_available_mb() < 512.0);
+    if (!pss_over && !sys_pressure) return;
+
+    // Collect awake non-active, non-audible background tabs ordered oldest-first
+    std::vector<Tab*> candidates;
+    for (auto& t : tabs_) {
+        if (t->id == active_tab_id_) continue;
+        if (t->hibernated || !t->webview) continue;
+        if (t->is_playing_audio && !t->is_muted) continue;
+        candidates.push_back(t.get());
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](Tab* a, Tab* b) {
+        return a->last_active < b->last_active;
+    });
+
+    int slept = 0;
+    // Under system OOM pressure, reclaim all background tabs; under PSS budget, reclaim oldest half (at least 1)
+    size_t target_reclaim = sys_pressure ? candidates.size()
+                                         : std::max<size_t>(1, (candidates.size() + 1) / 2);
+    for (size_t i = 0; i < candidates.size() && i < target_reclaim; ++i) {
+        if (hibernate_tab(candidates[i]->id)) slept++;
+    }
+
+    if (webkit_initialized_ && network_session_) {
+        WebKitWebsiteDataManager* mgr = webkit_network_session_get_website_data_manager(network_session_);
+        webkit_website_data_manager_clear(mgr, WEBKIT_WEBSITE_DATA_MEMORY_CACHE, 0, nullptr, nullptr, nullptr);
+    }
+
+    if (slept > 0 || sys_pressure) {
+        last_auto_reclaim_ = now;
+        trim_heap_memory();
+        if (slept > 0) {
+            schedule_sidebar_rebuild();
+            std::string reason = sys_pressure
+                ? ("🛡 系统内存 " + std::to_string(static_cast<int>(snap.sys_used_percent())) + "% · 自动休眠 ")
+                : "🛡 内存超过预算 · 自动休眠 ";
+            show_toast(reason + std::to_string(slept) + " 个后台标签");
+        }
+    }
 }
 
 void BrowserWindow::enforce_awake_tab_budget() {
@@ -1503,9 +1575,11 @@ void BrowserWindow::close_tab(int tab_id) {
     }
 
     if (closing->webview) {
-        webkit_web_view_terminate_web_process(WEBKIT_WEB_VIEW(closing->webview));
-        gtk_stack_remove(GTK_STACK(web_stack_), closing->webview);
-        closing->webview = nullptr;
+        terminate_webview_safely(closing);
+    }
+    if (closing->session_state) {
+        g_bytes_unref(closing->session_state);
+        closing->session_state = nullptr;
     }
     if (closing->favicon) {
         g_object_unref(closing->favicon);
@@ -1650,10 +1724,12 @@ void BrowserWindow::navigate_active(const std::string& raw_input) {
     if (url == kNewTabUrl) {
         // Switching back to native New Tab tears down WebView immediately (0 MB!)
         if (t->webview) {
-            webkit_web_view_terminate_web_process(WEBKIT_WEB_VIEW(t->webview));
-            gtk_stack_remove(GTK_STACK(web_stack_), t->webview);
-            t->webview = nullptr;
+            terminate_webview_safely(t);
             trim_heap_memory();
+        }
+        if (t->session_state) {
+            g_bytes_unref(t->session_state);
+            t->session_state = nullptr;
         }
         t->url = kNewTabUrl;
         t->title = "新标签页";
@@ -1723,9 +1799,15 @@ void BrowserWindow::on_pwd_script_message(WebKitUserContentManager*, JSCValue* v
 }
 
 void BrowserWindow::handle_password_script_message(const std::string& json_payload) {
-    std::string type = extract_json_string(json_payload, "type");
-    std::string origin = PasswordVault::normalize_origin(extract_json_string(json_payload, "origin"));
-    if (origin.empty()) return;
+    auto fields = parse_flat_json_object(json_payload);
+    auto get_field = [&](const char* k) -> std::string {
+        auto it = fields.find(k);
+        return (it != fields.end()) ? it->second : "";
+    };
+
+    std::string type = get_field("type");
+    std::string origin = PasswordVault::normalize_origin(get_field("origin"));
+    if (origin.empty() || vault_.is_locked()) return;
 
     // Verify origin matches the currently active tab to prevent cross-tab spoofing
     Tab* t = active_tab();
@@ -1744,12 +1826,15 @@ void BrowserWindow::handle_password_script_message(const std::string& json_paylo
 
     if (type == "capture") {
         if (vault_.is_never_save(origin)) return;
-        std::string username = extract_json_string(json_payload, "username");
-        std::string password = extract_json_string(json_payload, "password");
+        std::string username = get_field("username");
+        std::string password = get_field("password");
         if (password.empty()) return;
 
         int status = vault_.check_status(origin, username, password);
-        if (status == 0) return; // Already saved identically
+        if (status == 0) {
+            OPENSSL_cleanse(password.data(), password.size());
+            return; // Already saved identically
+        }
 
         if (config_.password_autosave_silent) {
             vault_.save_or_update(origin, username, password);
@@ -1758,6 +1843,7 @@ void BrowserWindow::handle_password_script_message(const std::string& json_paylo
         } else {
             show_password_prompt(origin, username, password, status == 2);
         }
+        OPENSSL_cleanse(password.data(), password.size());
     }
 }
 
@@ -1791,7 +1877,26 @@ void BrowserWindow::hide_password_prompt() {
     gtk_widget_set_visible(pwd_prompt_card_, FALSE);
     // Wipe sensitive plaintext from prompt widgets & pending struct
     gtk_editable_set_text(GTK_EDITABLE(pwd_prompt_pass_entry_), "");
+    if (!pending_pwd_.password.empty()) {
+        OPENSSL_cleanse(pending_pwd_.password.data(), pending_pwd_.password.size());
+    }
     pending_pwd_ = {};
+}
+
+void BrowserWindow::schedule_clipboard_clear() {
+    if (clipboard_clear_timer_id_) g_source_remove(clipboard_clear_timer_id_);
+    clipboard_clear_timer_id_ = g_timeout_add_seconds(30, &BrowserWindow::on_clipboard_clear_timeout, this);
+}
+
+gboolean BrowserWindow::on_clipboard_clear_timeout(gpointer user_data) {
+    auto* self = static_cast<BrowserWindow*>(user_data);
+    self->clipboard_clear_timer_id_ = 0;
+    GdkClipboard* cb = gdk_display_get_clipboard(gdk_display_get_default());
+    if (cb) {
+        gdk_clipboard_set_text(cb, "");
+    }
+    self->show_toast("🔒 已自动清空剪贴板中的密码");
+    return G_SOURCE_REMOVE;
 }
 
 void BrowserWindow::show_password_manager_popover(GtkWidget* anchor) {
@@ -1806,6 +1911,53 @@ void BrowserWindow::show_password_manager_popover(GtkWidget* anchor) {
     gtk_widget_add_css_class(hdr, "zen-pop-title");
     gtk_widget_set_halign(hdr, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(root), hdr);
+
+    if (vault_.is_locked()) {
+        GtkWidget* lock_desc = gtk_label_new("保险库已由主密码 (PBKDF2-SHA256) 锁定，请输入主密码解锁：");
+        gtk_widget_add_css_class(lock_desc, "zen-pop-desc");
+        gtk_label_set_wrap(GTK_LABEL(lock_desc), TRUE);
+        gtk_widget_set_halign(lock_desc, GTK_ALIGN_START);
+
+        GtkWidget* mp_entry = gtk_password_entry_new();
+        gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(mp_entry), TRUE);
+        g_object_set(mp_entry, "placeholder-text", "输入主密码解锁...", nullptr);
+
+        GtkWidget* unlock_btn = gtk_button_new_with_label("🔓 解锁保险库");
+        gtk_widget_add_css_class(unlock_btn, "zen-btn-primary");
+        g_object_set_data(G_OBJECT(unlock_btn), "mp-entry", mp_entry);
+
+        auto do_unlock = +[](GtkWidget* widget, gpointer ud) {
+            auto* self = static_cast<BrowserWindow*>(ud);
+            GtkWidget* entry = GTK_IS_EDITABLE(widget)
+                                   ? widget
+                                   : static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(widget), "mp-entry"));
+            const char* raw = entry ? gtk_editable_get_text(GTK_EDITABLE(entry)) : "";
+            std::string mp = raw ? raw : "";
+            if (entry) gtk_editable_set_text(GTK_EDITABLE(entry), "");
+            bool ok = self->vault_.unlock_with_master_password(mp);
+            if (!mp.empty()) OPENSSL_cleanse(mp.data(), mp.size());
+            GtkWidget* p = gtk_widget_get_ancestor(widget, GTK_TYPE_POPOVER);
+            if (ok) {
+                if (p) gtk_popover_popdown(GTK_POPOVER(p));
+                self->sync_toolbar_to_active_tab();
+                self->show_toast("🔓 密码保险库已解锁");
+            } else {
+                self->show_toast("❌ 主密码错误，解密校验失败");
+            }
+        };
+        g_signal_connect(unlock_btn, "clicked", G_CALLBACK(do_unlock), this);
+        g_signal_connect(mp_entry, "activate", G_CALLBACK(do_unlock), this);
+
+        gtk_box_append(GTK_BOX(root), lock_desc);
+        gtk_box_append(GTK_BOX(root), mp_entry);
+        gtk_box_append(GTK_BOX(root), unlock_btn);
+        gtk_popover_set_child(GTK_POPOVER(pop), root);
+        g_signal_connect(pop, "closed", G_CALLBACK(+[](GtkPopover* p, gpointer) {
+            gtk_widget_unparent(GTK_WIDGET(p));
+        }), nullptr);
+        gtk_popover_popup(GTK_POPOVER(pop));
+        return;
+    }
 
     Tab* cur_tab = active_tab();
     std::string cur_origin = cur_tab ? PasswordVault::normalize_origin(cur_tab->url) : "";
@@ -1889,13 +2041,19 @@ void BrowserWindow::show_password_manager_popover(GtkWidget* anchor) {
             gtk_widget_add_css_class(btn_copy, "zen-chip");
             auto* pass_copy = new std::string(c.password);
             g_object_set_data_full(G_OBJECT(btn_copy), "pwd", pass_copy,
-                                   +[](gpointer p) { delete static_cast<std::string*>(p); });
+                                   +[](gpointer p) {
+                                       auto* s = static_cast<std::string*>(p);
+                                       if (!s->empty()) OPENSSL_cleanse(s->data(), s->size());
+                                       delete s;
+                                   });
             g_signal_connect(btn_copy, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer ud) {
+                auto* self = static_cast<BrowserWindow*>(ud);
                 auto* pw = static_cast<std::string*>(g_object_get_data(G_OBJECT(b), "pwd"));
                 if (pw) {
                     GdkClipboard* cb = gdk_display_get_clipboard(gdk_display_get_default());
                     gdk_clipboard_set_text(cb, pw->c_str());
-                    static_cast<BrowserWindow*>(ud)->show_toast("📋 密码已复制到剪贴板");
+                    self->schedule_clipboard_clear();
+                    self->show_toast("📋 密码已复制（30秒后自动清空剪贴板）");
                 }
             }), this);
             gtk_box_append(GTK_BOX(btn_row), btn_copy);
@@ -1944,6 +2102,38 @@ void BrowserWindow::show_password_manager_popover(GtkWidget* anchor) {
         gtk_box_append(GTK_BOX(root), btn_add);
     }
 
+    // Optional Master Password upgrade (replaces plaintext .vault.key with PBKDF2-SHA256)
+    if (!vault_.uses_master_password()) {
+        GtkWidget* mp_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget* mp_set_entry = gtk_password_entry_new();
+        gtk_widget_set_hexpand(mp_set_entry, TRUE);
+        g_object_set(mp_set_entry, "placeholder-text", "设置主密码 (≥6位)", nullptr);
+        GtkWidget* btn_set_mp = gtk_button_new_with_label("启用主密码");
+        gtk_widget_add_css_class(btn_set_mp, "zen-chip");
+        g_object_set_data(G_OBJECT(btn_set_mp), "mp-set-entry", mp_set_entry);
+        g_signal_connect(btn_set_mp, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer ud) {
+            auto* self = static_cast<BrowserWindow*>(ud);
+            auto* entry = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(b), "mp-set-entry"));
+            const char* raw = entry ? gtk_editable_get_text(GTK_EDITABLE(entry)) : "";
+            std::string mp = raw ? raw : "";
+            if (entry) gtk_editable_set_text(GTK_EDITABLE(entry), "");
+            if (mp.size() < 6) {
+                if (!mp.empty()) OPENSSL_cleanse(mp.data(), mp.size());
+                self->show_toast("主密码至少需要 6 个字符");
+                return;
+            }
+            bool ok = self->vault_.set_master_password(mp);
+            OPENSSL_cleanse(mp.data(), mp.size());
+            GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+            if (p) gtk_popover_popdown(GTK_POPOVER(p));
+            self->show_toast(ok ? "🛡 已启用 PBKDF2 主密码并移除明文 .vault.key"
+                                : "启用主密码失败");
+        }), this);
+        gtk_box_append(GTK_BOX(mp_row), mp_set_entry);
+        gtk_box_append(GTK_BOX(mp_row), btn_set_mp);
+        gtk_box_append(GTK_BOX(root), mp_row);
+    }
+
     gtk_popover_set_child(GTK_POPOVER(pop), root);
     g_signal_connect(pop, "closed", G_CALLBACK(+[](GtkPopover* p, gpointer) {
         gtk_widget_unparent(GTK_WIDGET(p));
@@ -1982,7 +2172,23 @@ void BrowserWindow::rebuild_workspace_bar() {
     }
 }
 
+void BrowserWindow::schedule_sidebar_rebuild() {
+    if (sidebar_rebuild_idle_id_ != 0) return;
+    sidebar_rebuild_idle_id_ = g_idle_add(&BrowserWindow::on_sidebar_rebuild_idle, this);
+}
+
+gboolean BrowserWindow::on_sidebar_rebuild_idle(gpointer user_data) {
+    auto* self = static_cast<BrowserWindow*>(user_data);
+    self->sidebar_rebuild_idle_id_ = 0;
+    self->rebuild_sidebar_tabs();
+    return G_SOURCE_REMOVE;
+}
+
 void BrowserWindow::rebuild_sidebar_tabs() {
+    if (sidebar_rebuild_idle_id_ != 0) {
+        g_source_remove(sidebar_rebuild_idle_id_);
+        sidebar_rebuild_idle_id_ = 0;
+    }
     GtkWidget* child = gtk_widget_get_first_child(essentials_grid_);
     while (child) {
         GtkWidget* next = gtk_widget_get_next_sibling(child);
@@ -2202,7 +2408,41 @@ void BrowserWindow::update_ntp_clock() {
 }
 
 void BrowserWindow::update_memory_hud() {
-    MemorySnapshot snap = sample_memory_usage();
+    if (mem_sampling_in_flight_) return;
+    mem_sampling_in_flight_ = true;
+
+    // Sample /proc/<pid>/smaps_rollup & /proc/meminfo off the GTK UI thread to prevent mmap_lock stalls
+    GTask* task = g_task_new(nullptr, cancellable_, &BrowserWindow::on_mem_sample_ready,
+                             new AsyncCallbackGuard{alive_, this});
+    g_task_run_in_thread(task, +[](GTask* t, gpointer, gpointer, GCancellable*) {
+        auto* snap = new MemorySnapshot(sample_memory_usage());
+        g_task_return_pointer(t, snap, +[](gpointer p) { delete static_cast<MemorySnapshot*>(p); });
+    });
+    g_object_unref(task);
+}
+
+void BrowserWindow::on_mem_sample_ready(GObject*, GAsyncResult* res, gpointer user_data) {
+    std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(user_data));
+    GError* err = nullptr;
+    auto* snap = static_cast<MemorySnapshot*>(g_task_propagate_pointer(G_TASK(res), &err));
+    if (err) {
+        g_error_free(err);
+        if (*guard->alive) guard->self->mem_sampling_in_flight_ = false;
+        return;
+    }
+    if (!*guard->alive) {
+        delete snap;
+        return;
+    }
+    auto* self = guard->self;
+    self->mem_sampling_in_flight_ = false;
+    if (snap) {
+        self->apply_memory_snapshot(*snap);
+        delete snap;
+    }
+}
+
+void BrowserWindow::apply_memory_snapshot(const MemorySnapshot& snap) {
     double pss_mb = snap.total_pss_mb();
     std::string fmt = format_memory_mb(pss_mb);
 
@@ -2218,6 +2458,9 @@ void BrowserWindow::update_memory_hud() {
 
     std::ostringstream sub;
     sub << awake_web_count << " 活跃网页 · " << sleep_count << " 休眠 (0 MB)";
+    if (snap.sys_total_kb > 0) {
+        sub << " · 系统 " << static_cast<int>(snap.sys_used_percent()) << "%";
+    }
     gtk_label_set_text(GTK_LABEL(mem_sub_label_), sub.str().c_str());
 
     if (ntp_mem_hint_) {
@@ -2231,17 +2474,28 @@ void BrowserWindow::update_memory_hud() {
     tip << "真实物理内存占用 (Linux PSS)\n"
         << "• 浏览器主界面: " << format_memory_mb(snap.ui_pss_mb()) << "\n"
         << "• WebKit 子进程 (" << snap.child_process_count << "): " << format_memory_mb(snap.web_pss_mb()) << "\n"
-        << "• 总计 PSS: " << fmt << "  (RSS: " << format_memory_mb(snap.total_rss_mb()) << ")\n"
-        << "点击按钮立即休眠后台标签并清理内存缓存";
+        << "• 总计 PSS: " << fmt << "  (RSS: " << format_memory_mb(snap.total_rss_mb()) << ")\n";
+    if (snap.sys_total_kb > 0) {
+        tip << "• 系统内存: 已用 " << static_cast<int>(snap.sys_used_percent())
+            << "% (可用 " << format_memory_mb(snap.sys_available_mb())
+            << " / " << format_memory_mb(snap.sys_total_mb()) << ")\n";
+    }
+    tip << "点击按钮立即休眠后台标签并清理内存缓存";
     gtk_widget_set_tooltip_text(btn_ram_pill_top_, tip.str().c_str());
     gtk_widget_set_tooltip_text(mem_value_label_, tip.str().c_str());
 
-    double frac = std::clamp(pss_mb / 450.0, 0.03, 1.0);
+    double budget_mb = (config_.pss_limit_mb > 0) ? static_cast<double>(config_.pss_limit_mb) : 450.0;
+    double frac = std::clamp(pss_mb / (budget_mb * 1.25), 0.03, 1.0);
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(mem_progress_bar_), frac);
     gtk_widget_remove_css_class(mem_progress_bar_, "mem-warn");
     gtk_widget_remove_css_class(mem_progress_bar_, "mem-high");
-    if (pss_mb > 340.0) gtk_widget_add_css_class(mem_progress_bar_, "mem-high");
-    else if (pss_mb > 180.0) gtk_widget_add_css_class(mem_progress_bar_, "mem-warn");
+    if (pss_mb > budget_mb || snap.sys_used_percent() >= 88.0) {
+        gtk_widget_add_css_class(mem_progress_bar_, "mem-high");
+    } else if (pss_mb > budget_mb * 0.7) {
+        gtk_widget_add_css_class(mem_progress_bar_, "mem-warn");
+    }
+
+    check_memory_pressure_and_reclaim(snap);
 }
 
 void BrowserWindow::show_toast(const std::string& msg) {
@@ -2425,9 +2679,9 @@ void BrowserWindow::show_settings_popover(GtkWidget* anchor) {
 
     add_title("⚡ 内存优化策略");
     add_chip_row({
-        {"极致 (≤3页)", config_.memory_profile == MemoryProfile::Extreme},
-        {"均衡 (≤5页)", config_.memory_profile == MemoryProfile::Balanced},
-        {"流畅 (不限)", config_.memory_profile == MemoryProfile::Relaxed}
+        {"极致 (≤280M)", config_.memory_profile == MemoryProfile::Extreme},
+        {"均衡 (≤520M)", config_.memory_profile == MemoryProfile::Balanced},
+        {"流畅 (≤900M)", config_.memory_profile == MemoryProfile::Relaxed}
     }, [this](int idx) {
         config_.memory_profile = static_cast<MemoryProfile>(idx);
         apply_memory_profile();
@@ -2516,6 +2770,10 @@ void BrowserWindow::show_settings_popover(GtkWidget* anchor) {
     });
     add_toggle("切换工作区自动休眠旧标签", config_.workspace_auto_sleep, [this](bool v) {
         config_.workspace_auto_sleep = v;
+        storage_.save_config(config_);
+    });
+    add_toggle("系统高内存自动保护 (RAM≥88% 休眠)", config_.sys_oom_guard, [this](bool v) {
+        config_.sys_oom_guard = v;
         storage_.save_config(config_);
     });
 
@@ -2612,10 +2870,17 @@ void BrowserWindow::show_bookmarks_popover(GtkWidget* anchor) {
 }
 
 void BrowserWindow::update_suggestions(GtkWidget* anchor_entry, const std::string& query) {
-    if (!suggest_popover_ || anchor_entry != url_entry_top_) return;
+    if (!suggest_popover_ || (anchor_entry != url_entry_top_ && anchor_entry != url_entry_zen_)) return;
     if (query.size() < 2 || !gtk_widget_has_focus(anchor_entry)) {
         gtk_popover_popdown(GTK_POPOVER(suggest_popover_));
         return;
+    }
+
+    if (gtk_widget_get_parent(suggest_popover_) != anchor_entry) {
+        gtk_popover_popdown(GTK_POPOVER(suggest_popover_));
+        gtk_widget_unparent(suggest_popover_);
+        gtk_widget_set_parent(suggest_popover_, anchor_entry);
+        gtk_widget_set_size_request(suggest_box_, (anchor_entry == url_entry_zen_) ? 228 : 440, -1);
     }
 
     std::string qlow = to_lower_ascii(query);
@@ -2736,7 +3001,7 @@ gboolean BrowserWindow::on_download_decide_destination(WebKitDownload* download,
     std::error_code ec;
     fs::create_directories(dl_dir, ec);
 
-    std::string fname = (suggested && suggested[0] != '\0') ? suggested : "download.bin";
+    std::string fname = sanitize_download_filename(suggested ? suggested : "");
     fs::path dest = dl_dir / fname;
     int suffix = 1;
     while (fs::exists(dest)) {

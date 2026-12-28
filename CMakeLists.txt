@@ -30,3 +30,13 @@ target_compile_options(zenlite PRIVATE
     -Wextra
     -Wno-unused-parameter
 )
+
+enable_testing()
+add_executable(zenlite_tests
+    tests/test_core.cpp
+    src/storage.cpp
+    src/password_vault.cpp
+)
+target_link_libraries(zenlite_tests PRIVATE PkgConfig::CRYPTO)
+target_compile_options(zenlite_tests PRIVATE -O2 -Wall -Wextra)
+add_test(NAME zenlite_core_tests COMMAND zenlite_tests)

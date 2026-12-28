@@ -22,6 +22,7 @@ struct Workspace {
 struct Tab {
     int id = 0;
     int workspace_id = 0;
+    int process_group_id = 0; // Tracks shared WebProcess across related-view popups
     std::string url;
     std::string title;
     bool pinned = false;
@@ -32,8 +33,9 @@ struct Tab {
     double zoom_level = 1.0;
     std::time_t last_active = 0;
 
-    GtkWidget* webview = nullptr; // nullptr when hibernated OR native New Tab (0 bytes WebKit RAM!)
+    GtkWidget* webview = nullptr;       // nullptr when hibernated OR native New Tab (0 bytes WebKit RAM!)
     GdkTexture* favicon = nullptr;
+    GBytes* session_state = nullptr;    // Serialized WebKit Back/Forward history (~1-4 KB) kept across hibernation
 };
 
 struct ClosedTab {
@@ -58,6 +60,10 @@ public:
     void open_url_in_new_tab(const std::string& url, bool switch_to = true);
 
 private:
+    // Lifetime guard for async GLib/WebKit callbacks (prevents Use-After-Free on window close)
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+    GCancellable* cancellable_ = nullptr;
+
     // Core GTK/WebKit objects (WebKit is lazily initialized only on first real web URL!)
     GtkApplication* app_ = nullptr;
     GtkWidget* window_ = nullptr;
@@ -70,6 +76,7 @@ private:
     WebKitUserContentManager* content_manager_ = nullptr;
     WebKitUserContentFilterStore* filter_store_ = nullptr;
     WebKitUserContentFilter* adblock_filter_ = nullptr;
+    WebKitUserContentFilter* custom_adblock_filter_ = nullptr;
     WebKitUserContentFilter* eco_filter_ = nullptr;
 
     // Layout widgets
@@ -154,12 +161,18 @@ private:
     std::vector<ClosedTab> closed_tabs_;
 
     int next_tab_id_ = 1;
+    int next_process_group_id_ = 1;
     int active_tab_id_ = -1;
     int active_workspace_id_ = 0;
 
     guint mem_timer_id_ = 0;
     guint idle_sleep_timer_id_ = 0;
     guint clock_timer_id_ = 0;
+    guint purge_refresh_timer_id_ = 0;
+    guint clipboard_clear_timer_id_ = 0;
+    guint sidebar_rebuild_idle_id_ = 0;
+    bool mem_sampling_in_flight_ = false;
+    std::time_t last_auto_reclaim_ = 0;
 
     // Initialization
     void ensure_webkit_initialized();
@@ -177,6 +190,8 @@ private:
     // Tab management & hibernation
     Tab* find_tab(int tab_id);
     Tab* active_tab();
+    int count_awake_in_process_group(int group_id, int exclude_tab_id = -1) const;
+    void terminate_webview_safely(Tab* tab);
     int create_tab(const std::string& url, bool switch_to = true, bool pinned = false,
                    int workspace_id = -1, WebKitWebView* related_view = nullptr,
                    const std::string& title_override = "");
@@ -186,6 +201,7 @@ private:
     int hibernate_inactive_tabs(bool include_other_workspaces = true);
     void deep_purge_memory();
     void enforce_awake_tab_budget();
+    void check_memory_pressure_and_reclaim(const MemorySnapshot& snap);
     void close_tab(int tab_id);
     void reopen_closed_tab();
     void toggle_pin_tab(int tab_id);
@@ -207,14 +223,17 @@ private:
     void show_password_prompt(const std::string& origin, const std::string& username,
                               const std::string& password, bool is_update);
     void hide_password_prompt();
+    void schedule_clipboard_clear();
     void show_password_manager_popover(GtkWidget* anchor);
 
     // UI sync
     void apply_layout_mode();
+    void schedule_sidebar_rebuild();
     void rebuild_sidebar_tabs();
     void rebuild_workspace_bar();
     void sync_toolbar_to_active_tab();
     void update_memory_hud();
+    void apply_memory_snapshot(const MemorySnapshot& snap);
     void update_ntp_clock();
     void show_toast(const std::string& msg);
     void show_tab_context_menu(GtkWidget* anchor, int tab_id, double x, double y);
@@ -228,14 +247,18 @@ private:
 
     // Static GTK/WebKit callbacks
     static gboolean on_mem_timer(gpointer user_data);
+    static void on_mem_sample_ready(GObject* source, GAsyncResult* res, gpointer user_data);
     static gboolean on_idle_sleep_timer(gpointer user_data);
     static gboolean on_clock_timer(gpointer user_data);
     static gboolean on_toast_timeout(gpointer user_data);
+    static gboolean on_clipboard_clear_timeout(gpointer user_data);
+    static gboolean on_sidebar_rebuild_idle(gpointer user_data);
     static gboolean on_key_pressed(GtkEventControllerKey* ctrl, guint keyval, guint keycode,
                                    GdkModifierType state, gpointer user_data);
     static void on_download_started(WebKitNetworkSession* session, WebKitDownload* download, gpointer user_data);
     static gboolean on_download_decide_destination(WebKitDownload* download, const gchar* suggested, gpointer user_data);
     static void on_adblock_filter_saved(GObject* source, GAsyncResult* res, gpointer user_data);
+    static void on_custom_adblock_filter_saved(GObject* source, GAsyncResult* res, gpointer user_data);
     static void on_eco_filter_saved(GObject* source, GAsyncResult* res, gpointer user_data);
     static void on_pwd_script_message(WebKitUserContentManager* mgr, JSCValue* value, gpointer user_data);
 };

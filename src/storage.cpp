@@ -1,11 +1,14 @@
 #include "storage.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -25,10 +28,16 @@ std::string get_xdg_dir(const char* env_var, const std::string& fallback_subpath
 
 } // namespace
 
-Storage::Storage() {
-    config_dir_ = get_xdg_dir("XDG_CONFIG_HOME", ".config");
-    data_dir_ = get_xdg_dir("XDG_DATA_HOME", ".local/share");
-    cache_dir_ = get_xdg_dir("XDG_CACHE_HOME", ".cache");
+Storage::Storage(const std::string& root_override) {
+    if (!root_override.empty()) {
+        config_dir_ = root_override + "/config";
+        data_dir_ = root_override + "/data";
+        cache_dir_ = root_override + "/cache";
+    } else {
+        config_dir_ = get_xdg_dir("XDG_CONFIG_HOME", ".config");
+        data_dir_ = get_xdg_dir("XDG_DATA_HOME", ".local/share");
+        cache_dir_ = get_xdg_dir("XDG_CACHE_HOME", ".cache");
+    }
 
     std::error_code ec;
     fs::create_directories(config_dir_, ec);
@@ -42,6 +51,34 @@ std::string Storage::sanitize_field(const std::string& s) {
         if (c == '\t' || c == '\n' || c == '\r') c = ' ';
     }
     return out;
+}
+
+bool Storage::write_file_atomic(const std::string& path, const std::string& content) {
+    std::string tmp = path + ".tmp." + std::to_string(getpid());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+
+    const char* p = content.data();
+    size_t remaining = content.size();
+    while (remaining > 0) {
+        ssize_t w = write(fd, p, remaining);
+        if (w <= 0) {
+            close(fd);
+            unlink(tmp.c_str());
+            return false;
+        }
+        p += w;
+        remaining -= static_cast<size_t>(w);
+    }
+
+    fsync(fd);
+    close(fd);
+
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 BrowserConfig Storage::load_config() const {
@@ -81,6 +118,10 @@ BrowserConfig Storage::load_config() const {
             cfg.password_autosave_silent = (v == "1");
         } else if (k == "restore_session") {
             cfg.restore_session = (v != "0");
+        } else if (k == "sys_oom_guard") {
+            cfg.sys_oom_guard = (v != "0");
+        } else if (k == "pss_limit_mb") {
+            cfg.pss_limit_mb = std::max(0, std::atoi(v.c_str()));
         } else if (k == "max_awake_tabs") {
             cfg.max_awake_tabs = std::max(0, std::atoi(v.c_str()));
         } else if (k == "idle_sleep_seconds") {
@@ -93,8 +134,7 @@ BrowserConfig Storage::load_config() const {
 }
 
 void Storage::save_config(const BrowserConfig& cfg) const {
-    std::ofstream f(config_dir_ + "/config.ini", std::ios::trunc);
-    if (!f.is_open()) return;
+    std::ostringstream f;
     f << "memory_profile=" << static_cast<int>(cfg.memory_profile) << "\n";
     f << "layout_mode=" << static_cast<int>(cfg.layout_mode) << "\n";
     f << "dark_theme=" << (cfg.dark_theme ? 1 : 0) << "\n";
@@ -107,9 +147,12 @@ void Storage::save_config(const BrowserConfig& cfg) const {
     f << "password_autofill=" << (cfg.password_autofill ? 1 : 0) << "\n";
     f << "password_autosave_silent=" << (cfg.password_autosave_silent ? 1 : 0) << "\n";
     f << "restore_session=" << (cfg.restore_session ? 1 : 0) << "\n";
+    f << "sys_oom_guard=" << (cfg.sys_oom_guard ? 1 : 0) << "\n";
+    f << "pss_limit_mb=" << cfg.pss_limit_mb << "\n";
     f << "max_awake_tabs=" << cfg.max_awake_tabs << "\n";
     f << "idle_sleep_seconds=" << cfg.idle_sleep_seconds << "\n";
     f << "search_engine=" << sanitize_field(cfg.search_engine) << "\n";
+    write_file_atomic(config_dir_ + "/config.ini", f.str());
 }
 
 std::vector<Bookmark> Storage::load_bookmarks() const {
@@ -138,11 +181,11 @@ std::vector<Bookmark> Storage::load_bookmarks() const {
 }
 
 void Storage::save_bookmarks(const std::vector<Bookmark>& bookmarks) const {
-    std::ofstream f(config_dir_ + "/bookmarks.tsv", std::ios::trunc);
-    if (!f.is_open()) return;
+    std::ostringstream f;
     for (const auto& b : bookmarks) {
         f << sanitize_field(b.url) << '\t' << sanitize_field(b.title) << '\n';
     }
+    write_file_atomic(config_dir_ + "/bookmarks.tsv", f.str());
 }
 
 bool Storage::is_bookmarked(const std::vector<Bookmark>& bookmarks, const std::string& url) const {
@@ -173,11 +216,11 @@ std::vector<HistoryEntry> Storage::load_history() const {
 }
 
 void Storage::save_history(const std::vector<HistoryEntry>& history) const {
-    std::ofstream f(data_dir_ + "/history.tsv", std::ios::trunc);
-    if (!f.is_open()) return;
+    std::ostringstream f;
     for (const auto& h : history) {
         f << h.timestamp << '\t' << sanitize_field(h.url) << '\t' << sanitize_field(h.title) << '\n';
     }
+    write_file_atomic(data_dir_ + "/history.tsv", f.str());
 }
 
 void Storage::append_history(std::vector<HistoryEntry>& history, const std::string& title, const std::string& url) const {
@@ -236,8 +279,7 @@ std::vector<SessionTab> Storage::load_session() const {
 }
 
 void Storage::save_session(const std::vector<SessionTab>& tabs) const {
-    std::ofstream f(config_dir_ + "/session.tsv", std::ios::trunc);
-    if (!f.is_open()) return;
+    std::ostringstream f;
     for (const auto& t : tabs) {
         f << t.workspace_id << '\t'
           << (t.pinned ? 1 : 0) << '\t'
@@ -245,6 +287,7 @@ void Storage::save_session(const std::vector<SessionTab>& tabs) const {
           << sanitize_field(t.url) << '\t'
           << sanitize_field(t.title) << '\n';
     }
+    write_file_atomic(config_dir_ + "/session.tsv", f.str());
 }
 
 } // namespace zenlite

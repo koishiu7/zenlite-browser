@@ -158,25 +158,72 @@ inline constexpr const char* kPasswordManagerScript = R"JS(
 )JS";
 
 // Ultra-lightweight memory-saver user script (runs in "zenlite_eco_world"):
-// 1. Pauses hidden video/audio elements when tab loses visibility to save decoder RAM/CPU.
-// 2. Marks images lazy & async-decoded to avoid eager full-page image decoding spikes.
+// 1. Marks initial and SPA-inserted images lazy & async-decoded to prevent eager bitmap RAM spikes.
+// 2. Limits video preload buffers to metadata unless actively playing.
+// 3. Pauses hidden muted video elements when a tab loses visibility to save decoder RAM/CPU.
 inline constexpr const char* kMemorySaverScript = R"JS(
 (function() {
   if (window.__zenliteMemInit) return;
   window.__zenliteMemInit = true;
 
-  function applyLazy() {
-    var imgs = document.getElementsByTagName('img');
-    for (var i = 0; i < imgs.length; i++) {
-      if (!imgs[i].hasAttribute('loading')) imgs[i].setAttribute('loading', 'lazy');
-      if (!imgs[i].hasAttribute('decoding')) imgs[i].setAttribute('decoding', 'async');
+  function tuneImg(img) {
+    if (!img || img.nodeType !== 1) return;
+    if (!img.hasAttribute('loading')) img.setAttribute('loading', 'lazy');
+    if (!img.hasAttribute('decoding')) img.setAttribute('decoding', 'async');
+  }
+
+  function tuneVideo(v) {
+    if (!v || v.nodeType !== 1) return;
+    if (v.paused && !v.autoplay && (!v.preload || v.preload === 'auto')) {
+      v.preload = 'metadata';
     }
   }
 
+  function applyLazy(root) {
+    var scope = root || document;
+    if (!scope.getElementsByTagName) return;
+    var imgs = scope.getElementsByTagName('img');
+    for (var i = 0; i < imgs.length; i++) tuneImg(imgs[i]);
+    var vids = scope.getElementsByTagName('video');
+    for (var j = 0; j < vids.length; j++) tuneVideo(vids[j]);
+  }
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', applyLazy, { once: true });
+    document.addEventListener('DOMContentLoaded', function() { applyLazy(document); }, { once: true });
   } else {
-    applyLazy();
+    applyLazy(document);
+  }
+
+  // Handle SPA / infinite-scroll DOM insertions with low-overhead batching
+  var pendingNodes = [];
+  var flushTimer = null;
+  function flushPending() {
+    flushTimer = null;
+    var batch = pendingNodes;
+    pendingNodes = [];
+    for (var i = 0; i < batch.length; i++) {
+      var n = batch[i];
+      if (!n || n.nodeType !== 1) continue;
+      if (n.tagName === 'IMG') tuneImg(n);
+      else if (n.tagName === 'VIDEO') tuneVideo(n);
+      else applyLazy(n);
+    }
+  }
+
+  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+    var obs = new MutationObserver(function(muts) {
+      if (pendingNodes.length > 200) return;
+      for (var i = 0; i < muts.length; i++) {
+        var added = muts[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          if (added[j].nodeType === 1) pendingNodes.push(added[j]);
+        }
+      }
+      if (pendingNodes.length && !flushTimer) {
+        flushTimer = setTimeout(flushPending, 250);
+      }
+    });
+    obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   document.addEventListener('visibilitychange', function() {

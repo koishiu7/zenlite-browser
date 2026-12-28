@@ -25,9 +25,9 @@ struct SessionTab {
 };
 
 enum class MemoryProfile {
-    Extreme = 0,   // Max 3 awake tabs, 128MB limit, 120s idle sleep
-    Balanced = 1,  // Max 5 awake tabs, 280MB limit, 300s idle sleep
-    Relaxed = 2    // Unlimited awake tabs, 560MB limit, 600s idle sleep
+    Extreme = 0,   // Max 3 awake tabs, 128MB WebProcess limit, 280MB PSS cap, 120s idle sleep
+    Balanced = 1,  // Max 5 awake tabs, 280MB WebProcess limit, 520MB PSS cap, 300s idle sleep
+    Relaxed = 2    // Unlimited awake tabs, 560MB WebProcess limit, 900MB PSS cap, 600s idle sleep
 };
 
 enum class LayoutMode {
@@ -48,6 +48,8 @@ struct BrowserConfig {
     bool password_autofill = true;
     bool password_autosave_silent = false;
     bool restore_session = true;
+    bool sys_oom_guard = true;     // Auto-reclaim when system RAM >= 88% or available < 512 MB
+    int pss_limit_mb = 280;        // Browser total PSS watchdog ceiling (0 = off)
     int max_awake_tabs = 3;        // 0 = unlimited
     int idle_sleep_seconds = 120;  // 0 = off
     std::string search_engine = "duckduckgo"; // duckduckgo, google, bing, baidu
@@ -55,7 +57,7 @@ struct BrowserConfig {
 
 class Storage {
 public:
-    Storage();
+    explicit Storage(const std::string& root_override = "");
 
     const std::string& config_dir() const { return config_dir_; }
     const std::string& data_dir() const { return data_dir_; }
@@ -81,6 +83,7 @@ private:
     std::string cache_dir_;
 
     static std::string sanitize_field(const std::string& s);
+    static bool write_file_atomic(const std::string& path, const std::string& content);
     void save_history(const std::vector<HistoryEntry>& history) const;
 };
 
