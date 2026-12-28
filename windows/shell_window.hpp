@@ -36,6 +36,16 @@ struct WinClosedTab {
     int workspace_id = 0;
 };
 
+struct QuickSwitchItem {
+    enum class Kind { OpenTab, Bookmark, History, Navigate };
+    Kind kind = Kind::OpenTab;
+    int tab_id = -1;
+    std::string title;
+    std::string subtitle;
+    std::string url;
+    std::string badge;
+};
+
 class ShellWindow {
 public:
     ShellWindow(HINSTANCE hinst,
@@ -53,6 +63,7 @@ public:
     static constexpr const wchar_t* kWindowClass = L"ZenLiteBrowserMainWindow";
     static constexpr const wchar_t* kToastClass = L"ZenLiteToastOverlay";
     static constexpr const wchar_t* kFindClass = L"ZenLiteFindOverlay";
+    static constexpr const wchar_t* kQuickClass = L"ZenLiteQuickSwitchOverlay";
 
 private:
     HINSTANCE hinst_ = nullptr;
@@ -62,10 +73,15 @@ private:
     HWND toast_hwnd_ = nullptr;
     HWND find_popup_hwnd_ = nullptr;
     HWND find_edit_ = nullptr;
+    HWND quick_hwnd_ = nullptr;
+    HWND quick_edit_ = nullptr;
     HFONT ui_font_ = nullptr;
+    HFONT ui_bold_font_ = nullptr;
+    HFONT ui_small_font_ = nullptr;
     HBRUSH edit_brush_dark_ = nullptr;
     HBRUSH edit_brush_light_ = nullptr;
     bool find_visible_ = false;
+    bool quick_visible_ = false;
     bool fullscreen_ = false;
     bool persist_session_ = true;
     bool cleanup_profile_on_exit_ = false;
@@ -84,13 +100,20 @@ private:
     std::vector<WinWorkspace> workspaces_;
     std::vector<std::unique_ptr<TabHost>> tabs_;
     std::vector<WinClosedTab> closed_tabs_;
+    std::vector<int> mru_tab_ids_;
 
     int next_tab_id_ = 1;
     int active_tab_id_ = -1;
+    int split_tab_id_ = -1;
+    float split_ratio_ = 0.5f;
+    bool dragging_splitter_ = false;
     int active_workspace_id_ = 0;
     float sidebar_scroll_y_ = 0.0f;
     D2D1_POINT_2F hover_dip_{-1.0f, -1.0f};
     bool tracking_mouse_ = false;
+
+    std::vector<QuickSwitchItem> quick_items_;
+    int quick_selected_ = 0;
 
     WinMemorySnapshot last_mem_;
     std::string toast_text_;
@@ -109,24 +132,35 @@ private:
     void restore_or_seed_tabs(const std::string& initial_url);
     void save_session_now();
 
-    // Tab management
+    // Tab management & Split View
     TabHost* find_tab(int tab_id);
     TabHost* active_tab();
+    TabHost* split_tab();
+    bool is_split_active() const { return split_tab_id_ >= 0 && split_tab_id_ != active_tab_id_; }
+    void record_mru(int tab_id);
     TabCallbacks make_tab_callbacks();
     int create_tab(const std::string& url, bool switch_to = true, bool pinned = false,
                    int workspace_id = -1, const std::string& title_override = "");
     void activate_tab(int tab_id);
-    void wake_tab(TabHost* tab, bool make_visible);
+    void toggle_split_view(int target_tab_id = -1);
+    void close_split_view();
+    void wake_tab(TabHost* tab, bool make_visible, bool for_split_right = false);
     void close_tab(int tab_id);
     void reopen_closed_tab();
     void switch_workspace(int workspace_id);
-    void switch_relative_tab(int delta);
+    void switch_mru_tab(bool reverse = false);
+    void launch_new_window();
     void navigate_active(const std::string& raw_input);
     void toggle_bookmark_current();
     void deep_purge_memory();
     void stop_engine_if_idle(bool force = false);
     void toggle_fullscreen(bool enter);
     void toggle_find_bar(bool show);
+
+    // Quick Switcher (Ctrl+K)
+    void toggle_quick_switcher(bool show);
+    void refresh_quick_switcher_results(const std::string& query);
+    void execute_quick_switcher(int index, bool open_in_split);
 
     // Memory monitoring & watchdog
     MemoryPolicyConfig current_policy_config() const;
@@ -151,6 +185,7 @@ private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK toast_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK quick_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                                UINT_PTR id, DWORD_PTR ref_data);

@@ -29,8 +29,10 @@ constexpr UINT_PTR kTimerStartupTrim = 4;
 constexpr UINT_PTR kSubOmnibox = 101;
 constexpr UINT_PTR kSubNtpEdit = 102;
 constexpr UINT_PTR kSubFindEdit = 103;
+constexpr UINT_PTR kSubQuickEdit = 104;
 
 // Tab context menu command IDs
+constexpr UINT kCmdTabSplit = 1000;
 constexpr UINT kCmdTabFreeze = 1001;
 constexpr UINT kCmdTabDiscard = 1002;
 constexpr UINT kCmdTabWake = 1003;
@@ -51,6 +53,7 @@ constexpr UINT kCmdSearchDdg = 2020;
 constexpr UINT kCmdSearchGoogle = 2021;
 constexpr UINT kCmdSearchBing = 2022;
 constexpr UINT kCmdSearchBaidu = 2023;
+constexpr UINT kCmdNewWindow = 2029;
 constexpr UINT kCmdDeepPurge = 2030;
 constexpr UINT kCmdStopEngine = 2031;
 
@@ -69,6 +72,8 @@ constexpr DWORD kDwmwaDarkMode = 20;
 #else
 constexpr DWORD kDwmwaDarkMode = DWMWA_USE_IMMERSIVE_DARK_MODE;
 #endif
+constexpr DWORD kDwmwaWindowCornerPreference = 33;
+constexpr DWORD kDwmwcpRound = 2;
 constexpr DWORD kDwmwaSystemBackdropType = 38;
 constexpr DWORD kDwmsbtMainWindowMica = 2;
 
@@ -94,12 +99,12 @@ ShellWindow::ShellWindow(HINSTANCE hinst,
         {2, "专注", "◐"}
     };
 
-    edit_brush_dark_ = CreateSolidBrush(RGB(27, 29, 39));
+    edit_brush_dark_ = CreateSolidBrush(RGB(28, 30, 39));
     edit_brush_light_ = CreateSolidBrush(RGB(255, 255, 255));
 
     engine_.set_on_engine_exited([this]() {
         if (hwnd_ && IsWindow(hwnd_)) {
-            show_toast("⚡ WebView2 引擎已完全释放（0 进程待机）");
+            show_toast("WebView2 引擎已完全释放（0 进程待机）");
             trigger_memory_sample();
         }
     });
@@ -112,7 +117,10 @@ ShellWindow::~ShellWindow() {
     engine_.stop_engine();
     if (toast_hwnd_) DestroyWindow(toast_hwnd_);
     if (find_popup_hwnd_) DestroyWindow(find_popup_hwnd_);
+    if (quick_hwnd_) DestroyWindow(quick_hwnd_);
     if (ui_font_) DeleteObject(ui_font_);
+    if (ui_bold_font_) DeleteObject(ui_bold_font_);
+    if (ui_small_font_) DeleteObject(ui_small_font_);
     if (edit_brush_dark_) DeleteObject(edit_brush_dark_);
     if (edit_brush_light_) DeleteObject(edit_brush_light_);
 
@@ -127,7 +135,7 @@ bool ShellWindow::create(const std::string& initial_url) {
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &ShellWindow::wnd_proc;
     wc.hInstance = hinst_;
     wc.hIcon = app_icon;
@@ -152,7 +160,15 @@ bool ShellWindow::create(const std::string& initial_url) {
     fwc.lpszClassName = kFindClass;
     RegisterClassExW(&fwc);
 
-    // Compute DPI-aware initial window size clamped to 92% of primary monitor work area
+    WNDCLASSEXW qwc{};
+    qwc.cbSize = sizeof(qwc);
+    qwc.lpfnWndProc = &ShellWindow::quick_wnd_proc;
+    qwc.hInstance = hinst_;
+    qwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    qwc.lpszClassName = kQuickClass;
+    RegisterClassExW(&qwc);
+
+    // DPI-aware initial size clamped to 92% of primary monitor work area
     HDC screen_dc = GetDC(nullptr);
     int init_dpi = screen_dc ? GetDeviceCaps(screen_dc, LOGPIXELSX) : 96;
     if (screen_dc) ReleaseDC(nullptr, screen_dc);
@@ -160,8 +176,8 @@ bool ShellWindow::create(const std::string& initial_url) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int work_w = std::max<int>(800, work.right - work.left);
     int work_h = std::max<int>(600, work.bottom - work.top);
-    int win_w = std::min<int>(static_cast<int>(work_w * 0.90), MulDiv(1180, init_dpi, 96));
-    int win_h = std::min<int>(static_cast<int>(work_h * 0.90), MulDiv(760, init_dpi, 96));
+    int win_w = std::min<int>(static_cast<int>(work_w * 0.90), MulDiv(1240, init_dpi, 96));
+    int win_h = std::min<int>(static_cast<int>(work_h * 0.90), MulDiv(780, init_dpi, 96));
     int win_x = work.left + std::max(0, (work_w - win_w) / 2);
     int win_y = work.top + std::max(0, (work_h - win_h) / 2);
 
@@ -174,16 +190,19 @@ bool ShellWindow::create(const std::string& initial_url) {
         nullptr, nullptr, hinst_, this);
     if (!hwnd_) return false;
 
+    // Trigger WM_NCCALCSIZE for frameless Zen integrated caption bar
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
     float dpi = static_cast<float>(GetDpiForWindow(hwnd_));
     renderer_.set_dpi(dpi);
     renderer_.init(hwnd_);
     apply_dwm_attributes();
 
-    // Native EDIT controls (themed seamlessly inside Direct2D rounded pills)
     omnibox_edit_ = CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT,
-        0, 0, 200, 22, hwnd_, nullptr, hinst_, nullptr);
+        0, 0, 180, 20, hwnd_, nullptr, hinst_, nullptr);
     SetWindowSubclass(omnibox_edit_, &ShellWindow::edit_subclass_proc, kSubOmnibox,
                       reinterpret_cast<DWORD_PTR>(this));
 
@@ -194,24 +213,17 @@ bool ShellWindow::create(const std::string& initial_url) {
     SetWindowSubclass(ntp_edit_, &ShellWindow::edit_subclass_proc, kSubNtpEdit,
                       reinterpret_cast<DWORD_PTR>(this));
 
-    // Owned click-through layered Toast popup (renders strictly ABOVE WebView2 HWND!)
+    // Owned click-through layered Toast popup (always above WebView2!)
     toast_hwnd_ = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        kToastClass, L"",
-        WS_POPUP,
-        0, 0, 360, 36,
-        hwnd_, nullptr, hinst_, this);
-    if (toast_hwnd_) {
-        SetLayeredWindowAttributes(toast_hwnd_, 0, 238, LWA_ALPHA);
-    }
+        kToastClass, L"", WS_POPUP,
+        0, 0, 360, 36, hwnd_, nullptr, hinst_, this);
+    if (toast_hwnd_) SetLayeredWindowAttributes(toast_hwnd_, 0, 240, LWA_ALPHA);
 
-    // Owned Find-in-Page popup (renders strictly ABOVE WebView2 HWND!)
+    // Owned Find-in-Page popup (always above WebView2!)
     find_popup_hwnd_ = CreateWindowExW(
-        WS_EX_TOOLWINDOW,
-        kFindClass, L"",
-        WS_POPUP,
-        0, 0, 260, 36,
-        hwnd_, nullptr, hinst_, this);
+        WS_EX_TOOLWINDOW, kFindClass, L"", WS_POPUP,
+        0, 0, 260, 36, hwnd_, nullptr, hinst_, this);
     if (find_popup_hwnd_) {
         find_edit_ = CreateWindowExW(
             0, L"EDIT", L"",
@@ -221,10 +233,27 @@ bool ShellWindow::create(const std::string& initial_url) {
                           reinterpret_cast<DWORD_PTR>(this));
     }
 
-    SendMessageW(omnibox_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"输入网址或搜索内容..."));
+    // Owned Zen Quick Switcher Command Palette (Ctrl+K — always above WebView2!)
+    quick_hwnd_ = CreateWindowExW(
+        WS_EX_TOOLWINDOW, kQuickClass, L"", WS_POPUP,
+        0, 0, 560, 420, hwnd_, nullptr, hinst_, this);
+    if (quick_hwnd_) {
+        quick_edit_ = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT,
+            16, 14, 520, 26, quick_hwnd_, nullptr, hinst_, nullptr);
+        SetWindowSubclass(quick_edit_, &ShellWindow::edit_subclass_proc, kSubQuickEdit,
+                          reinterpret_cast<DWORD_PTR>(this));
+    }
+
+    SendMessageW(omnibox_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索或输入网址..."));
     SendMessageW(ntp_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索内容，或直接输入网址..."));
     if (find_edit_) {
         SendMessageW(find_edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"页内查找 (Enter 下一个 / Esc 关闭)"));
+    }
+    if (quick_edit_) {
+        SendMessageW(quick_edit_, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(L"快速切换标签 / 书签 / 历史（Shift+Enter 分屏打开）..."));
     }
 
     update_fonts_and_controls();
@@ -233,12 +262,11 @@ bool ShellWindow::create(const std::string& initial_url) {
 
     SetTimer(hwnd_, kTimerMemory, 5000, nullptr);
     SetTimer(hwnd_, kTimerClock, 15000, nullptr);
-    // Reclaim one-time Direct2D/DirectWrite init pages so cold-start NTP drops to < 10 MB!
     SetTimer(hwnd_, kTimerStartupTrim, 1800, nullptr);
     trigger_memory_sample();
 
     if (!EngineManager::is_runtime_installed()) {
-        show_toast("⚠ 未检测到 WebView2 Runtime，请安装 Evergreen WebView2 后访问网页");
+        show_toast("未检测到 WebView2 Runtime，请安装 Evergreen WebView2 后访问网页");
     }
     return true;
 }
@@ -259,25 +287,42 @@ void ShellWindow::apply_dwm_attributes() {
     if (!hwnd_) return;
     BOOL dark = config_.dark_theme ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd_, kDwmwaDarkMode, &dark, sizeof(dark));
+    DWORD corner = kDwmwcpRound;
+    DwmSetWindowAttribute(hwnd_, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
     DWORD backdrop = kDwmsbtMainWindowMica;
     DwmSetWindowAttribute(hwnd_, kDwmwaSystemBackdropType, &backdrop, sizeof(backdrop));
+    // Subtle top 1px glass margin restores native Win11 drop shadow on frameless windows
+    MARGINS shadow{0, 0, 1, 0};
+    DwmExtendFrameIntoClientArea(hwnd_, &shadow);
 }
 
 void ShellWindow::update_fonts_and_controls() {
     if (ui_font_) DeleteObject(ui_font_);
-    int height = -MulDiv(10, static_cast<int>(renderer_.dpi()), 72);
-    ui_font_ = CreateFontW(height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    if (ui_bold_font_) DeleteObject(ui_bold_font_);
+    if (ui_small_font_) DeleteObject(ui_small_font_);
+
+    int dpi = static_cast<int>(renderer_.dpi());
+    ui_font_ = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
+    ui_bold_font_ = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
+    ui_small_font_ = CreateFontW(-MulDiv(8, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI Variable Text");
+
     if (omnibox_edit_) SendMessageW(omnibox_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
     if (ntp_edit_) SendMessageW(ntp_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
     if (find_edit_) SendMessageW(find_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
+    if (quick_edit_) SendMessageW(quick_edit_, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font_), TRUE);
 }
 
 void ShellWindow::reposition_overlays() {
     if (!hwnd_ || IsIconic(hwnd_)) {
         if (toast_hwnd_) ShowWindow(toast_hwnd_, SW_HIDE);
         if (find_popup_hwnd_) ShowWindow(find_popup_hwnd_, SW_HIDE);
+        if (quick_hwnd_) ShowWindow(quick_hwnd_, SW_HIDE);
         return;
     }
 
@@ -286,7 +331,8 @@ void ShellWindow::reposition_overlays() {
     UINT w = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
     UINT h = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
     float scale = renderer_.dpi() / 96.0f;
-    LayoutMetrics m = renderer_.compute_layout(w, h, config_.sidebar_visible && !fullscreen_);
+    LayoutMetrics m = renderer_.compute_layout(w, h, config_.sidebar_visible && !fullscreen_,
+                                               is_split_active(), split_ratio_);
     if (fullscreen_) m.viewport_px = rc;
 
     if (toast_hwnd_ && !toast_text_.empty()) {
@@ -326,6 +372,32 @@ void ShellWindow::reposition_overlays() {
             ShowWindow(find_popup_hwnd_, SW_HIDE);
         }
     }
+
+    if (quick_hwnd_) {
+        if (quick_visible_) {
+            int qw = std::min<int>(static_cast<int>(560.0f * scale), std::max<int>(360, static_cast<int>(w) - 48));
+            int row_h = static_cast<int>(44.0f * scale);
+            int hdr_h = static_cast<int>(52.0f * scale);
+            int rows = std::clamp(static_cast<int>(quick_items_.size()), 1, 8);
+            int qh = hdr_h + rows * row_h + static_cast<int>(12.0f * scale);
+            POINT pt{};
+            pt.x = (static_cast<int>(w) - qw) / 2;
+            pt.y = std::max<int>(static_cast<int>(46.0f * scale), static_cast<int>(h * 0.14f));
+            ClientToScreen(hwnd_, &pt);
+            SetWindowPos(quick_hwnd_, HWND_TOP, pt.x, pt.y, qw, qh, SWP_NOACTIVATE);
+            HRGN rgn = CreateRoundRectRgn(0, 0, qw + 1, qh + 1, static_cast<int>(16.0f * scale), static_cast<int>(16.0f * scale));
+            SetWindowRgn(quick_hwnd_, rgn, TRUE);
+            if (quick_edit_) {
+                int pad = static_cast<int>(14.0f * scale);
+                MoveWindow(quick_edit_, pad, static_cast<int>(14.0f * scale),
+                           qw - pad * 2, static_cast<int>(24.0f * scale), TRUE);
+            }
+            ShowWindow(quick_hwnd_, SW_SHOW);
+            InvalidateRect(quick_hwnd_, nullptr, TRUE);
+        } else {
+            ShowWindow(quick_hwnd_, SW_HIDE);
+        }
+    }
 }
 
 void ShellWindow::relayout() {
@@ -337,9 +409,11 @@ void ShellWindow::relayout() {
     renderer_.resize(w, h, renderer_.dpi());
 
     bool show_sidebar = config_.sidebar_visible && !fullscreen_;
-    LayoutMetrics m = renderer_.compute_layout(w, h, show_sidebar);
+    bool split_on = is_split_active() && !fullscreen_;
+    LayoutMetrics m = renderer_.compute_layout(w, h, show_sidebar, split_on, split_ratio_);
     if (fullscreen_) {
         m.viewport_px = rc;
+        m.split_left_px = rc;
     }
 
     if (omnibox_edit_) {
@@ -352,19 +426,24 @@ void ShellWindow::relayout() {
     TabHost* cur = active_tab();
     bool is_ntp = (!cur || cur->url == kNewTabUrl);
     if (ntp_edit_) {
-        ShowWindow(ntp_edit_, (is_ntp && !fullscreen_) ? SW_SHOW : SW_HIDE);
+        ShowWindow(ntp_edit_, (is_ntp && !fullscreen_ && !split_on) ? SW_SHOW : SW_HIDE);
         MoveWindow(ntp_edit_, m.ntp_edit_px.left, m.ntp_edit_px.top,
                    m.ntp_edit_px.right - m.ntp_edit_px.left,
                    m.ntp_edit_px.bottom - m.ntp_edit_px.top, TRUE);
     }
 
     for (auto& t : tabs_) {
-        if (t->has_controller()) {
-            t->set_bounds(m.viewport_px);
-            t->set_visible(t->id == active_tab_id_ && !is_ntp);
-            if (t->id == active_tab_id_ && !is_ntp) {
-                t->notify_parent_position_changed();
-            }
+        if (!t->has_controller()) continue;
+        if (t->id == active_tab_id_ && !is_ntp) {
+            t->set_bounds(split_on ? m.split_left_px : m.viewport_px);
+            t->set_visible(true);
+            t->notify_parent_position_changed();
+        } else if (split_on && t->id == split_tab_id_ && t->url != kNewTabUrl) {
+            t->set_bounds(m.split_right_px);
+            t->set_visible(true);
+            t->notify_parent_position_changed();
+        } else {
+            t->set_visible(false);
         }
     }
     reposition_overlays();
@@ -394,11 +473,9 @@ void ShellWindow::restore_or_seed_tabs(const std::string& initial_url) {
             int max_ws = static_cast<int>(workspaces_.size()) - 1;
             for (const auto& st : saved) {
                 int safe_ws = (st.workspace_id >= 0 && st.workspace_id <= max_ws) ? st.workspace_id : 0;
-                // Restore all background tabs in T2 Discarded (0 MB) state!
                 int id = create_tab(st.url, false, st.pinned, safe_ws, st.title);
                 if (st.active) active_id = id;
             }
-            // Preserve existing session and open CLI URL in a new active tab!
             if (!initial_url.empty()) {
                 create_tab(resolve_input_to_url(initial_url, config_.search_engine),
                            true, false, active_workspace_id_);
@@ -437,6 +514,15 @@ TabHost* ShellWindow::find_tab(int tab_id) {
 
 TabHost* ShellWindow::active_tab() {
     return find_tab(active_tab_id_);
+}
+
+TabHost* ShellWindow::split_tab() {
+    return is_split_active() ? find_tab(split_tab_id_) : nullptr;
+}
+
+void ShellWindow::record_mru(int tab_id) {
+    mru_tab_ids_.erase(std::remove(mru_tab_ids_.begin(), mru_tab_ids_.end(), tab_id), mru_tab_ids_.end());
+    mru_tab_ids_.insert(mru_tab_ids_.begin(), tab_id);
 }
 
 TabCallbacks ShellWindow::make_tab_callbacks() {
@@ -478,37 +564,38 @@ int ShellWindow::create_tab(const std::string& url, bool switch_to, bool pinned,
     return id;
 }
 
-void ShellWindow::wake_tab(TabHost* tab, bool make_visible) {
+void ShellWindow::wake_tab(TabHost* tab, bool make_visible, bool for_split_right) {
     if (!tab || tab->url == kNewTabUrl) return;
     last_web_activity_sec_ = static_cast<int64_t>(std::time(nullptr));
 
     RECT rc{};
     GetClientRect(hwnd_, &rc);
+    bool split_on = is_split_active() && !fullscreen_;
     LayoutMetrics m = renderer_.compute_layout(
         static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left)),
         static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top)),
-        config_.sidebar_visible && !fullscreen_);
-    if (fullscreen_) m.viewport_px = rc;
+        config_.sidebar_visible && !fullscreen_, split_on, split_ratio_);
+    RECT bounds = fullscreen_ ? rc : (for_split_right ? m.split_right_px : (split_on ? m.split_left_px : m.viewport_px));
 
     if (tab->has_controller()) {
         tab->resume(make_visible);
-        tab->set_bounds(m.viewport_px);
+        tab->set_bounds(bounds);
         return;
     }
 
     int tid = tab->id;
     engine_.ensure_initialized(
         config_.memory_profile,
-        [this, tid, make_visible, bounds = m.viewport_px](HRESULT hr, ICoreWebView2Environment* env) {
+        [this, tid, make_visible, for_split_right, bounds](HRESULT hr, ICoreWebView2Environment* env) {
             if (FAILED(hr) || !env) {
-                show_toast("⚠ 无法启动 WebView2（请确认已安装 Evergreen WebView2 Runtime）");
+                show_toast("无法启动 WebView2（请确认已安装 Evergreen WebView2 Runtime）");
                 return;
             }
             TabHost* t = find_tab(tid);
             if (!t || t->url == kNewTabUrl) return;
+            bool vis = make_visible && (tid == active_tab_id_ || (for_split_right && tid == split_tab_id_));
             t->attach_and_load(hwnd_, bounds, env, adblock_, config_.adblock_enabled,
-                               config_.eco_mode, config_.dark_theme,
-                               make_visible && (tid == active_tab_id_), make_tab_callbacks());
+                               config_.eco_mode, config_.dark_theme, vis, make_tab_callbacks());
             invalidate();
         });
 }
@@ -517,7 +604,17 @@ void ShellWindow::activate_tab(int tab_id) {
     TabHost* t = find_tab(tab_id);
     if (!t) return;
 
-    if (TabHost* prev = active_tab(); prev && prev->id != tab_id && prev->has_controller()) {
+    // Clicking the right-hand split tab swaps focus without destroying split view
+    if (is_split_active() && tab_id == split_tab_id_) {
+        std::swap(active_tab_id_, split_tab_id_);
+        record_mru(active_tab_id_);
+        relayout();
+        sync_edit_controls();
+        if (TabHost* cur = active_tab(); cur && cur->has_controller()) cur->focus();
+        return;
+    }
+
+    if (TabHost* prev = active_tab(); prev && prev->id != tab_id && prev->id != split_tab_id_ && prev->has_controller()) {
         prev->set_visible(false);
         prev->last_active_sec = static_cast<int64_t>(std::time(nullptr));
     }
@@ -527,10 +624,13 @@ void ShellWindow::activate_tab(int tab_id) {
     }
 
     active_tab_id_ = tab_id;
+    record_mru(tab_id);
     t->last_active_sec = static_cast<int64_t>(std::time(nullptr));
 
     if (t->url != kNewTabUrl) {
-        wake_tab(t, true);
+        wake_tab(t, true, false);
+    } else if (is_split_active()) {
+        close_split_view();
     }
 
     relayout();
@@ -544,9 +644,68 @@ void ShellWindow::activate_tab(int tab_id) {
     }
 }
 
+void ShellWindow::toggle_split_view(int target_tab_id) {
+    if (target_tab_id < 0 && is_split_active()) {
+        close_split_view();
+        show_toast("已退出分屏视图");
+        return;
+    }
+
+    int chosen = target_tab_id;
+    if (chosen < 0 || chosen == active_tab_id_) {
+        // Pick the most recently used other real tab in current workspace (or any workspace)
+        for (int mid : mru_tab_ids_) {
+            TabHost* cand = find_tab(mid);
+            if (cand && cand->id != active_tab_id_ && cand->url != kNewTabUrl) {
+                chosen = cand->id;
+                break;
+            }
+        }
+        if (chosen < 0 || chosen == active_tab_id_) {
+            for (const auto& t : tabs_) {
+                if (t->id != active_tab_id_ && t->url != kNewTabUrl) {
+                    chosen = t->id;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (chosen < 0 || chosen == active_tab_id_) {
+        show_toast("需要至少 2 个网页标签才能开启分屏（按 Ctrl+K 选择标签并用 Shift+Enter 分屏）");
+        return;
+    }
+
+    TabHost* cur = active_tab();
+    if (!cur || cur->url == kNewTabUrl) {
+        activate_tab(chosen);
+        return;
+    }
+
+    split_tab_id_ = chosen;
+    if (TabHost* st = split_tab()) {
+        st->last_active_sec = static_cast<int64_t>(std::time(nullptr));
+        wake_tab(st, true, /*for_split_right=*/true);
+        show_toast("分屏双开：" + shorten_label(cur->title, 18) + "  |  " + shorten_label(st->title, 18));
+    }
+    relayout();
+}
+
+void ShellWindow::close_split_view() {
+    if (TabHost* st = split_tab(); st && st->has_controller()) {
+        st->set_visible(false);
+    }
+    split_tab_id_ = -1;
+    relayout();
+}
+
 void ShellWindow::close_tab(int tab_id) {
     auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto& p) { return p->id == tab_id; });
     if (it == tabs_.end()) return;
+
+    if (tab_id == split_tab_id_) {
+        split_tab_id_ = -1;
+    }
 
     if ((*it)->url != kNewTabUrl) {
         closed_tabs_.push_back({(*it)->url, (*it)->title, (*it)->workspace_id});
@@ -557,6 +716,7 @@ void ShellWindow::close_tab(int tab_id) {
     int idx = static_cast<int>(it - tabs_.begin());
     (*it)->discard();
     tabs_.erase(it);
+    mru_tab_ids_.erase(std::remove(mru_tab_ids_.begin(), mru_tab_ids_.end(), tab_id), mru_tab_ids_.end());
     MemorySamplerWin::trim_host_working_set();
 
     if (tabs_.empty()) {
@@ -566,17 +726,23 @@ void ShellWindow::close_tab(int tab_id) {
 
     if (was_active) {
         int next_id = -1;
-        for (int i = std::min(idx, static_cast<int>(tabs_.size()) - 1); i >= 0; --i) {
-            if (tabs_[static_cast<size_t>(i)]->workspace_id == active_workspace_id_ ||
-                tabs_[static_cast<size_t>(i)]->pinned) {
-                next_id = tabs_[static_cast<size_t>(i)]->id;
-                break;
+        if (split_tab_id_ >= 0) {
+            next_id = split_tab_id_;
+            split_tab_id_ = -1;
+        }
+        if (next_id < 0) {
+            for (int i = std::min(idx, static_cast<int>(tabs_.size()) - 1); i >= 0; --i) {
+                if (tabs_[static_cast<size_t>(i)]->workspace_id == active_workspace_id_ ||
+                    tabs_[static_cast<size_t>(i)]->pinned) {
+                    next_id = tabs_[static_cast<size_t>(i)]->id;
+                    break;
+                }
             }
         }
         if (next_id < 0) next_id = tabs_.front()->id;
         activate_tab(next_id);
     } else {
-        invalidate();
+        relayout();
         save_session_now();
     }
     trigger_memory_sample();
@@ -595,15 +761,26 @@ void ShellWindow::reopen_closed_tab() {
 
 void ShellWindow::switch_workspace(int workspace_id) {
     if (workspace_id == active_workspace_id_) return;
+    if (is_split_active()) close_split_view();
     int prev_ws = active_workspace_id_;
     active_workspace_id_ = workspace_id;
     sidebar_scroll_y_ = 0.0f;
 
     int target_id = -1;
-    for (auto& t : tabs_) {
-        if (!t->pinned && t->workspace_id == workspace_id) {
-            target_id = t->id;
+    // Prefer most recently used tab in the target workspace
+    for (int mid : mru_tab_ids_) {
+        TabHost* cand = find_tab(mid);
+        if (cand && !cand->pinned && cand->workspace_id == workspace_id) {
+            target_id = cand->id;
             break;
+        }
+    }
+    if (target_id < 0) {
+        for (auto& t : tabs_) {
+            if (!t->pinned && t->workspace_id == workspace_id) {
+                target_id = t->id;
+                break;
+            }
         }
     }
     if (target_id < 0) {
@@ -627,7 +804,16 @@ void ShellWindow::switch_workspace(int workspace_id) {
     invalidate();
 }
 
-void ShellWindow::switch_relative_tab(int delta) {
+void ShellWindow::switch_mru_tab(bool reverse) {
+    // True MRU switching (Ctrl+Tab flips straight between your two most recent Jira/doc tabs!)
+    if (!reverse) {
+        for (int mid : mru_tab_ids_) {
+            if (mid != active_tab_id_ && find_tab(mid)) {
+                activate_tab(mid);
+                return;
+            }
+        }
+    }
     std::vector<int> ids;
     for (auto& t : tabs_) {
         if (t->pinned || t->workspace_id == active_workspace_id_) ids.push_back(t->id);
@@ -635,8 +821,22 @@ void ShellWindow::switch_relative_tab(int delta) {
     if (ids.size() <= 1) return;
     auto it = std::find(ids.begin(), ids.end(), active_tab_id_);
     int cur = (it != ids.end()) ? static_cast<int>(it - ids.begin()) : 0;
+    int delta = reverse ? -1 : 1;
     int next = (cur + delta + static_cast<int>(ids.size())) % static_cast<int>(ids.size());
     activate_tab(ids[static_cast<size_t>(next)]);
+}
+
+void ShellWindow::launch_new_window() {
+    wchar_t exe_path[MAX_PATH]{};
+    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) return;
+    std::wstring cmd = L"\"" + std::wstring(exe_path) + L"\" --new-instance";
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        show_toast("已打开独立新窗口");
+    }
 }
 
 void ShellWindow::navigate_active(const std::string& raw_input) {
@@ -656,7 +856,7 @@ void ShellWindow::navigate_active(const std::string& raw_input) {
 
     t->url = url;
     if (!t->has_controller()) {
-        wake_tab(t, true);
+        wake_tab(t, true, false);
     } else {
         t->navigate(url);
     }
@@ -674,7 +874,7 @@ void ShellWindow::toggle_bookmark_current() {
         show_toast("已取消收藏");
     } else {
         bookmarks_.push_back({t->title.empty() ? t->url : t->title, t->url});
-        show_toast("★ 已收藏到书签");
+        show_toast("已收藏到书签");
     }
     storage_.save_bookmarks(bookmarks_);
     invalidate();
@@ -683,7 +883,7 @@ void ShellWindow::toggle_bookmark_current() {
 void ShellWindow::deep_purge_memory() {
     int discarded = 0;
     for (auto& t : tabs_) {
-        if (t->id == active_tab_id_) continue;
+        if (t->id == active_tab_id_ || t->id == split_tab_id_) continue;
         if (t->playing_audio && !t->muted) {
             t->set_low_memory_target(true);
             continue;
@@ -696,8 +896,8 @@ void ShellWindow::deep_purge_memory() {
     MemorySamplerWin::trim_host_working_set();
 
     show_toast(discarded > 0
-                   ? ("⚡ 已丢弃 " + std::to_string(discarded) + " 个后台标签并压缩宿主工作集")
-                   : "⚡ 已压缩宿主工作集并释放闲置内存");
+                   ? ("已休眠释放 " + std::to_string(discarded) + " 个后台标签并压缩工作集")
+                   : "已压缩宿主工作集并释放闲置内存");
     invalidate();
     trigger_memory_sample();
 }
@@ -740,6 +940,7 @@ void ShellWindow::toggle_fullscreen(bool enter) {
 
 void ShellWindow::toggle_find_bar(bool show) {
     find_visible_ = show;
+    if (show && quick_visible_) toggle_quick_switcher(false);
     reposition_overlays();
     if (show && find_edit_) {
         SetFocus(find_edit_);
@@ -749,6 +950,108 @@ void ShellWindow::toggle_find_bar(bool show) {
             t->clear_find();
             if (t->has_controller()) t->focus();
         }
+    }
+}
+
+// === Zen Quick Switcher Command Palette (Ctrl+K) ===
+
+void ShellWindow::toggle_quick_switcher(bool show) {
+    quick_visible_ = show;
+    if (show) {
+        if (find_visible_) toggle_find_bar(false);
+        if (quick_edit_) SetWindowTextW(quick_edit_, L"");
+        refresh_quick_switcher_results("");
+        reposition_overlays();
+        if (quick_edit_) SetFocus(quick_edit_);
+    } else {
+        reposition_overlays();
+        if (TabHost* t = active_tab(); t && t->has_controller()) t->focus();
+    }
+}
+
+void ShellWindow::refresh_quick_switcher_results(const std::string& query) {
+    quick_items_.clear();
+    quick_selected_ = 0;
+    std::string qlow = to_lower_ascii(query);
+
+    auto ws_name = [&](int wid) -> std::string {
+        for (const auto& ws : workspaces_) if (ws.id == wid) return ws.name;
+        return "工作";
+    };
+
+    // 1. Open tabs across ALL workspaces (MRU prioritized when query is empty)
+    std::vector<TabHost*> ordered;
+    for (int mid : mru_tab_ids_) {
+        if (TabHost* t = find_tab(mid)) ordered.push_back(t);
+    }
+    for (const auto& t : tabs_) {
+        if (std::find(ordered.begin(), ordered.end(), t.get()) == ordered.end()) {
+            ordered.push_back(t.get());
+        }
+    }
+
+    for (TabHost* t : ordered) {
+        if (t->url == kNewTabUrl) continue;
+        if (!qlow.empty() &&
+            to_lower_ascii(t->title).find(qlow) == std::string::npos &&
+            to_lower_ascii(t->url).find(qlow) == std::string::npos) {
+            continue;
+        }
+        std::string badge = ws_name(t->workspace_id);
+        if (t->id == active_tab_id_) badge += " · 当前";
+        else if (t->id == split_tab_id_) badge += " · 分屏";
+        else if (t->state == TabLifecycleState::Frozen) badge += " · 冻结";
+        else if (t->state == TabLifecycleState::Discarded) badge += " · 0MB";
+        quick_items_.push_back({QuickSwitchItem::Kind::OpenTab, t->id, t->title, t->url, t->url, badge});
+        if (quick_items_.size() >= 6) break;
+    }
+
+    // 2. Bookmarks
+    for (const auto& b : bookmarks_) {
+        if (quick_items_.size() >= 8) break;
+        if (!qlow.empty() &&
+            to_lower_ascii(b.title).find(qlow) == std::string::npos &&
+            to_lower_ascii(b.url).find(qlow) == std::string::npos) {
+            continue;
+        }
+        quick_items_.push_back({QuickSwitchItem::Kind::Bookmark, -1, b.title, b.url, b.url, "书签"});
+    }
+
+    // 3. Recent History
+    for (const auto& h : history_) {
+        if (quick_items_.size() >= 8) break;
+        if (!qlow.empty() &&
+            to_lower_ascii(h.title).find(qlow) == std::string::npos &&
+            to_lower_ascii(h.url).find(qlow) == std::string::npos) {
+            continue;
+        }
+        quick_items_.push_back({QuickSwitchItem::Kind::History, -1, h.title, h.url, h.url, "历史"});
+    }
+
+    // 4. Direct search / URL open option when query is non-empty
+    if (!query.empty()) {
+        std::string target = resolve_input_to_url(query, config_.search_engine);
+        quick_items_.push_back({QuickSwitchItem::Kind::Navigate, -1, "打开 / 搜索: " + query, target, target, "新标签"});
+    }
+
+    reposition_overlays();
+    if (quick_hwnd_) InvalidateRect(quick_hwnd_, nullptr, TRUE);
+}
+
+void ShellWindow::execute_quick_switcher(int index, bool open_in_split) {
+    if (index < 0 || index >= static_cast<int>(quick_items_.size())) {
+        toggle_quick_switcher(false);
+        return;
+    }
+    QuickSwitchItem item = quick_items_[static_cast<size_t>(index)];
+    toggle_quick_switcher(false);
+
+    if (item.kind == QuickSwitchItem::Kind::OpenTab && item.tab_id >= 0) {
+        if (open_in_split) toggle_split_view(item.tab_id);
+        else activate_tab(item.tab_id);
+    } else {
+        int new_id = create_tab(item.url, !open_in_split, false, active_workspace_id_, item.title);
+        if (open_in_split) toggle_split_view(new_id);
     }
 }
 
@@ -793,9 +1096,7 @@ void ShellWindow::on_memory_snapshot_ready(const WinMemorySnapshot& snap,
             for (const auto& u : uris) {
                 if (u == t->url || (!u.empty() && t->url.rfind(u, 0) == 0)) {
                     auto it = snap.pid_mb.find(pid);
-                    if (it != snap.pid_mb.end()) {
-                        t->estimated_mb = it->second;
-                    }
+                    if (it != snap.pid_mb.end()) t->estimated_mb = it->second;
                     break;
                 }
             }
@@ -811,19 +1112,11 @@ void ShellWindow::on_memory_snapshot_ready(const WinMemorySnapshot& snap,
         if (t->state == TabLifecycleState::Active || t->state == TabLifecycleState::Frozen) {
             live_count++;
         }
+        bool visible_now = (t->id == active_tab_id_ || t->id == split_tab_id_);
         inputs.push_back({
-            t->id,
-            t->workspace_id,
-            t->state,
-            t->id == active_tab_id_,
-            t->pinned,
-            t->playing_audio,
-            t->muted,
-            t->has_active_download,
-            false,
-            t->last_active_sec,
-            t->frozen_since_sec,
-            t->estimated_mb
+            t->id, t->workspace_id, t->state, visible_now, t->pinned,
+            t->playing_audio, t->muted, t->has_active_download, false,
+            t->last_active_sec, t->frozen_since_sec, t->estimated_mb
         });
     }
     if (live_count > 0) last_web_activity_sec_ = now;
@@ -847,9 +1140,7 @@ void ShellWindow::apply_policy_decision(const PolicyDecision& decision, const Wi
 
     int64_t now = static_cast<int64_t>(std::time(nullptr));
     bool pressure_reclaim = (decision.level >= PressureLevel::Moderate);
-    if (pressure_reclaim && (now - last_reclaim_sec_ < 20)) {
-        return;
-    }
+    if (pressure_reclaim && (now - last_reclaim_sec_ < 20)) return;
 
     int frozen = 0;
     int discarded = 0;
@@ -881,8 +1172,8 @@ void ShellWindow::apply_policy_decision(const PolicyDecision& decision, const Wi
 
     if (pressure_reclaim && (discarded > 0 || frozen > 0)) {
         last_reclaim_sec_ = now;
-        std::string msg = "🛡 系统内存 " + std::to_string(static_cast<int>(snap.sys_used_percent)) + "% · ";
-        if (discarded > 0) msg += "自动丢弃 " + std::to_string(discarded) + " 个后台标签";
+        std::string msg = "系统内存 " + std::to_string(static_cast<int>(snap.sys_used_percent)) + "% · ";
+        if (discarded > 0) msg += "自动释放 " + std::to_string(discarded) + " 个后台标签";
         else msg += "自动冻结 " + std::to_string(frozen) + " 个后台标签";
         show_toast(msg);
     }
@@ -903,37 +1194,44 @@ void ShellWindow::show_tab_context_menu(int tab_id, POINT screen_pt) {
     TabHost* t = find_tab(tab_id);
     if (!t) return;
     HMENU menu = CreatePopupMenu();
-    if (t->state == TabLifecycleState::Active && t->id != active_tab_id_) {
-        AppendMenuW(menu, MF_STRING, kCmdTabFreeze, L"❄ 立即冻结 (T1 · 瞬时恢复)");
+
+    if (t->url != kNewTabUrl && t->id != active_tab_id_) {
+        AppendMenuW(menu, MF_STRING, kCmdTabSplit,
+                    t->id == split_tab_id_ ? L"退出此标签的分屏" : L"分屏并排查看 (与当前页同屏)");
     }
-    if (t->has_controller() && t->id != active_tab_id_) {
-        AppendMenuW(menu, MF_STRING, kCmdTabDiscard, L"☾ 立即丢弃 (T2 · 0 MB)");
+    if (t->state == TabLifecycleState::Active && t->id != active_tab_id_ && t->id != split_tab_id_) {
+        AppendMenuW(menu, MF_STRING, kCmdTabFreeze, L"立即冻结 (T1 · 瞬时恢复)");
+    }
+    if (t->has_controller() && t->id != active_tab_id_ && t->id != split_tab_id_) {
+        AppendMenuW(menu, MF_STRING, kCmdTabDiscard, L"立即休眠丢弃 (T2 · 0 MB)");
     }
     if (t->state == TabLifecycleState::Frozen || t->state == TabLifecycleState::Discarded) {
-        AppendMenuW(menu, MF_STRING, kCmdTabWake, L"☀ 唤醒此标签");
+        AppendMenuW(menu, MF_STRING, kCmdTabWake, L"唤醒此标签");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdTabPin,
-                t->pinned ? L"📌 移出 Essentials" : L"📌 固定到 Essentials");
-    AppendMenuW(menu, MF_STRING, kCmdTabDup, L"⧉ 复制标签页");
+    AppendMenuW(menu, MF_STRING, kCmdTabPin, t->pinned ? L"移出 Essentials" : L"固定到 Essentials");
+    AppendMenuW(menu, MF_STRING, kCmdTabDup, L"复制标签页");
     for (const auto& ws : workspaces_) {
         if (ws.id != t->workspace_id) {
-            std::wstring lbl = L"→ 移动到 " + utf8_to_wide(ws.icon + " " + ws.name);
+            std::wstring lbl = L"移动到工作区: " + utf8_to_wide(ws.name);
             AppendMenuW(menu, MF_STRING, kCmdTabMoveWsBase + ws.id, lbl.c_str());
         }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdTabClose, L"✕ 关闭标签页");
+    AppendMenuW(menu, MF_STRING, kCmdTabClose, L"关闭标签页");
 
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_pt.x, screen_pt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
 
-    if (cmd == kCmdTabFreeze) {
-        if (t->freeze([this]() { invalidate(); })) show_toast("❄ 标签已冻结（切回瞬时恢复）");
+    if (cmd == kCmdTabSplit) {
+        if (t->id == split_tab_id_) close_split_view();
+        else toggle_split_view(tab_id);
+    } else if (cmd == kCmdTabFreeze) {
+        if (t->freeze([this]() { invalidate(); })) show_toast("标签已冻结（切回瞬时恢复）");
     } else if (cmd == kCmdTabDiscard) {
         if (t->discard()) {
             MemorySamplerWin::trim_host_working_set();
-            show_toast("☾ 标签已丢弃，渲染进程已释放");
+            show_toast("标签已休眠，渲染进程已释放");
         }
     } else if (cmd == kCmdTabWake) {
         activate_tab(tab_id);
@@ -954,7 +1252,7 @@ void ShellWindow::show_tab_context_menu(int tab_id, POINT screen_pt) {
 
 void ShellWindow::show_bookmarks_menu(POINT screen_pt) {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"★ 书签收藏");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"书签收藏");
     if (bookmarks_.empty()) {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"  (暂无书签，按 Ctrl+D 收藏)");
     } else {
@@ -966,7 +1264,7 @@ void ShellWindow::show_bookmarks_menu(POINT screen_pt) {
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"🕒 最近访问");
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"最近访问");
     if (history_.empty()) {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"  (暂无历史记录)");
     } else {
@@ -976,7 +1274,7 @@ void ShellWindow::show_bookmarks_menu(POINT screen_pt) {
             AppendMenuW(menu, MF_STRING, kCmdHistoryBase + static_cast<UINT>(i), lbl.c_str());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdClearHistory, L"🧹 清空浏览历史");
+        AppendMenuW(menu, MF_STRING, kCmdClearHistory, L"清空浏览历史");
     }
 
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_pt.x, screen_pt.y, 0, hwnd_, nullptr);
@@ -988,7 +1286,7 @@ void ShellWindow::show_bookmarks_menu(POINT screen_pt) {
         navigate_active(history_[cmd - kCmdHistoryBase].url);
     } else if (cmd == kCmdClearHistory) {
         storage_.clear_history(history_);
-        show_toast("🧹 已清空浏览历史");
+        show_toast("已清空浏览历史");
     }
 }
 
@@ -996,44 +1294,47 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
     HMENU menu = CreatePopupMenu();
     auto check_flag = [](bool b) -> UINT { return MF_STRING | (b ? MF_CHECKED : MF_UNCHECKED); };
 
+    AppendMenuW(menu, MF_STRING, kCmdNewWindow, L"新建独立窗口 (Ctrl+N)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, check_flag(config_.memory_profile == MemoryProfile::Extreme),
-                kCmdProfExtreme, L"⚡ 极致省内存 (≤450 MB / 3页)");
+                kCmdProfExtreme, L"极致省内存 (<=450 MB / 3页)");
     AppendMenuW(menu, check_flag(config_.memory_profile == MemoryProfile::Balanced),
-                kCmdProfBalanced, L"⚡ 均衡模式 (≤800 MB / 6页)");
+                kCmdProfBalanced, L"均衡模式 (<=800 MB / 6页)");
     AppendMenuW(menu, check_flag(config_.memory_profile == MemoryProfile::Relaxed),
-                kCmdProfRelaxed, L"⚡ 流畅模式 (≤1.4 GB / 不限)");
+                kCmdProfRelaxed, L"流畅模式 (<=1.4 GB / 不限)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, check_flag(config_.sys_oom_guard), kCmdToggleOomGuard, L"🛡 系统高内存自动保护 (RAM≥88%)");
-    AppendMenuW(menu, check_flag(config_.adblock_enabled), kCmdToggleAdblock, L"🛡 广告与追踪器拦截 (Strict + 域名)");
-    AppendMenuW(menu, check_flag(config_.workspace_auto_sleep), kCmdToggleWsSleep, L"☾ 切换工作区自动冻结旧标签");
-    AppendMenuW(menu, check_flag(config_.dark_theme), kCmdToggleDark, L"🌙 深色模式 (Zen Obsidian)");
+    AppendMenuW(menu, check_flag(config_.sys_oom_guard), kCmdToggleOomGuard, L"系统高内存自动保护 (RAM>=90%)");
+    AppendMenuW(menu, check_flag(config_.adblock_enabled), kCmdToggleAdblock, L"广告与追踪器拦截 (Strict + 域名)");
+    AppendMenuW(menu, check_flag(config_.workspace_auto_sleep), kCmdToggleWsSleep, L"切换工作区自动冻结旧标签");
+    AppendMenuW(menu, check_flag(config_.dark_theme), kCmdToggleDark, L"深色模式 (Zen Obsidian)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, check_flag(config_.search_engine == "duckduckgo"), kCmdSearchDdg, L"🔍 搜索: DuckDuckGo");
-    AppendMenuW(menu, check_flag(config_.search_engine == "google"), kCmdSearchGoogle, L"🔍 搜索: Google");
-    AppendMenuW(menu, check_flag(config_.search_engine == "bing"), kCmdSearchBing, L"🔍 搜索: Bing");
-    AppendMenuW(menu, check_flag(config_.search_engine == "baidu"), kCmdSearchBaidu, L"🔍 搜索: 百度");
+    AppendMenuW(menu, check_flag(config_.search_engine == "duckduckgo"), kCmdSearchDdg, L"搜索: DuckDuckGo");
+    AppendMenuW(menu, check_flag(config_.search_engine == "google"), kCmdSearchGoogle, L"搜索: Google");
+    AppendMenuW(menu, check_flag(config_.search_engine == "bing"), kCmdSearchBing, L"搜索: Bing");
+    AppendMenuW(menu, check_flag(config_.search_engine == "baidu"), kCmdSearchBaidu, L"搜索: 百度");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdDeepPurge, L"⚡ 一键深度释放内存 (Ctrl+Shift+S)");
-    AppendMenuW(menu, MF_STRING, kCmdStopEngine, L"⏹ 释放全部网页并停机引擎 (T3)");
+    AppendMenuW(menu, MF_STRING, kCmdDeepPurge, L"一键深度释放内存 (Ctrl+Shift+S)");
+    AppendMenuW(menu, MF_STRING, kCmdStopEngine, L"释放全部网页并停机引擎 (T3)");
 
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_pt.x, screen_pt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
 
     switch (cmd) {
+        case kCmdNewWindow: launch_new_window(); break;
         case kCmdProfExtreme:
             config_.memory_profile = MemoryProfile::Extreme;
             storage_.save_config(config_);
-            show_toast("⚡ 已切换为极致省内存策略 (≤450 MB)");
+            show_toast("已切换为极致省内存策略 (<=450 MB)");
             break;
         case kCmdProfBalanced:
             config_.memory_profile = MemoryProfile::Balanced;
             storage_.save_config(config_);
-            show_toast("⚡ 已切换为均衡策略 (≤800 MB)");
+            show_toast("已切换为均衡策略 (<=800 MB)");
             break;
         case kCmdProfRelaxed:
             config_.memory_profile = MemoryProfile::Relaxed;
             storage_.save_config(config_);
-            show_toast("⚡ 已切换为流畅策略 (≤1.4 GB)");
+            show_toast("已切换为流畅策略 (<=1.4 GB)");
             break;
         case kCmdToggleOomGuard:
             config_.sys_oom_guard = !config_.sys_oom_guard;
@@ -1043,7 +1344,7 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
             config_.adblock_enabled = !config_.adblock_enabled;
             storage_.save_config(config_);
             for (auto& t : tabs_) t->set_tracking_prevention(config_.adblock_enabled);
-            show_toast(config_.adblock_enabled ? "🛡 已开启严格追踪防护与广告拦截" : "🛡 已暂停广告拦截");
+            show_toast(config_.adblock_enabled ? "已开启严格追踪防护与广告拦截" : "已暂停广告拦截");
             break;
         case kCmdToggleWsSleep:
             config_.workspace_auto_sleep = !config_.workspace_auto_sleep;
@@ -1060,13 +1361,14 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
         case kCmdSearchBaidu: config_.search_engine = "baidu"; storage_.save_config(config_); break;
         case kCmdDeepPurge: deep_purge_memory(); break;
         case kCmdStopEngine:
+            close_split_view();
             for (auto& t : tabs_) t->discard();
             if (TabHost* cur = active_tab(); cur && cur->url != kNewTabUrl) {
                 create_tab(kNewTabUrl, true, false, active_workspace_id_);
             }
             engine_.stop_engine();
             MemorySamplerWin::trim_host_working_set();
-            show_toast("⏹ 已进入 T3 停机状态（0 WebView2 进程）");
+            show_toast("已进入 T3 停机状态（0 WebView2 进程）");
             break;
         default: break;
     }
@@ -1075,6 +1377,7 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
 
 bool ShellWindow::handle_shortcut(UINT vkey, bool ctrl, bool shift, bool alt) {
     if (vkey == VK_ESCAPE) {
+        if (quick_visible_) { toggle_quick_switcher(false); return true; }
         if (find_visible_) { toggle_find_bar(false); return true; }
         if (fullscreen_) { toggle_fullscreen(false); return true; }
         return false;
@@ -1086,28 +1389,40 @@ bool ShellWindow::handle_shortcut(UINT vkey, bool ctrl, bool shift, bool alt) {
     if (alt && !ctrl) {
         if (vkey == VK_LEFT) { if (TabHost* t = active_tab()) t->go_back(); return true; }
         if (vkey == VK_RIGHT) { if (TabHost* t = active_tab()) t->go_forward(); return true; }
+        if (vkey == 'Q') { toggle_quick_switcher(!quick_visible_); return true; }
         if (vkey == 'D') {
             SetFocus(omnibox_edit_);
             SendMessageW(omnibox_edit_, EM_SETSEL, 0, -1);
             return true;
         }
+        // Alt+1 / Alt+2 / Alt+3: Instant Zen Workspace switch!
+        if (vkey >= '1' && vkey <= '3') {
+            switch_workspace(static_cast<int>(vkey - '1'));
+            return true;
+        }
     }
     if (!ctrl) return false;
+
+    if (alt) {
+        if (vkey == 'S') { toggle_split_view(); return true; }
+        if (vkey == 'C') {
+            config_.sidebar_visible = !config_.sidebar_visible;
+            storage_.save_config(config_);
+            relayout();
+            return true;
+        }
+    }
 
     if (shift) {
         if (vkey == 'T') { reopen_closed_tab(); return true; }
         if (vkey == 'S') { deep_purge_memory(); return true; }
         if (vkey == 'I') { if (TabHost* t = active_tab()) t->open_devtools(); return true; }
-        if (vkey == VK_TAB) { switch_relative_tab(-1); return true; }
-    }
-    if (alt && vkey == 'C') {
-        config_.sidebar_visible = !config_.sidebar_visible;
-        storage_.save_config(config_);
-        relayout();
-        return true;
+        if (vkey == VK_TAB) { switch_mru_tab(true); return true; }
     }
 
     switch (vkey) {
+        case 'K': toggle_quick_switcher(!quick_visible_); return true;
+        case 'N': launch_new_window(); return true;
         case 'T': create_tab(kNewTabUrl, true, false, active_workspace_id_); return true;
         case 'W': if (active_tab_id_ >= 0) close_tab(active_tab_id_); return true;
         case 'L':
@@ -1122,7 +1437,7 @@ bool ShellWindow::handle_shortcut(UINT vkey, bool ctrl, bool shift, bool alt) {
         case 'F': toggle_find_bar(true); return true;
         case 'R': if (TabHost* t = active_tab()) t->reload_or_stop(); return true;
         case 'D': toggle_bookmark_current(); return true;
-        case VK_TAB: switch_relative_tab(1); return true;
+        case VK_TAB: switch_mru_tab(false); return true;
         case VK_OEM_PLUS: case VK_ADD: if (TabHost* t = active_tab()) t->adjust_zoom(0.1); return true;
         case VK_OEM_MINUS: case VK_SUBTRACT: if (TabHost* t = active_tab()) t->adjust_zoom(-0.1); return true;
         case '0': if (TabHost* t = active_tab()) t->adjust_zoom(0.0, true); return true;
@@ -1152,6 +1467,15 @@ void ShellWindow::handle_left_click(float dip_x, float dip_y) {
     };
 
     switch (hit.kind) {
+        case HitRegionKind::WinMinimize:
+            ShowWindow(hwnd_, SW_MINIMIZE);
+            break;
+        case HitRegionKind::WinMaximize:
+            ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+            break;
+        case HitRegionKind::WinClose:
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+            break;
         case HitRegionKind::BtnSidebar:
             config_.sidebar_visible = !config_.sidebar_visible;
             storage_.save_config(config_);
@@ -1166,6 +1490,12 @@ void ShellWindow::handle_left_click(float dip_x, float dip_y) {
         case HitRegionKind::BtnReload:
             if (TabHost* t = active_tab()) t->reload_or_stop();
             break;
+        case HitRegionKind::BtnSplitView:
+            toggle_split_view();
+            break;
+        case HitRegionKind::BtnQuickSwitch:
+            toggle_quick_switcher(!quick_visible_);
+            break;
         case HitRegionKind::BtnBookmark:
             toggle_bookmark_current();
             break;
@@ -1177,7 +1507,7 @@ void ShellWindow::handle_left_click(float dip_x, float dip_y) {
             config_.adblock_enabled = !config_.adblock_enabled;
             storage_.save_config(config_);
             for (auto& t : tabs_) t->set_tracking_prevention(config_.adblock_enabled);
-            show_toast(config_.adblock_enabled ? "🛡 已开启广告与追踪器拦截" : "🛡 已暂停广告拦截");
+            show_toast(config_.adblock_enabled ? "已开启广告与追踪器拦截" : "已暂停广告拦截");
             invalidate();
             break;
         case HitRegionKind::BtnBookmarksMenu: {
@@ -1210,6 +1540,10 @@ void ShellWindow::handle_left_click(float dip_x, float dip_y) {
             break;
         case HitRegionKind::WorkspaceBtn:
             switch_workspace(hit.id);
+            break;
+        case HitRegionKind::SplitDivider:
+            dragging_splitter_ = true;
+            SetCapture(hwnd_);
             break;
         case HitRegionKind::NtpTile:
             if (hit.id >= 0 && hit.id < 4) navigate_active(kQuickUrls[hit.id]);
@@ -1249,6 +1583,9 @@ RenderModel ShellWindow::build_render_model() const {
     m.dark_theme = config_.dark_theme;
     m.accent = config_.accent;
     m.sidebar_visible = config_.sidebar_visible && !fullscreen_;
+    m.maximized = hwnd_ && (IsZoomed(hwnd_) != FALSE);
+    m.split_active = is_split_active() && !fullscreen_;
+    m.split_ratio = split_ratio_;
     m.adblock_enabled = config_.adblock_enabled;
     m.engine_running = engine_.is_ready();
     m.budget_mb = current_policy_config().browser_budget_mb;
@@ -1278,12 +1615,17 @@ RenderModel ShellWindow::build_render_model() const {
             m.can_forward = t->can_go_forward();
             m.is_loading = t->is_loading;
             m.bookmarked = storage_.is_bookmarked(bookmarks_, t->url);
+            m.active_title = t->title;
+        }
+        if (t->id == split_tab_id_) {
+            m.split_title = t->title;
         }
 
         if (t->pinned || t->workspace_id == active_workspace_id_) {
             m.tabs.push_back({
                 t->id, t->workspace_id, t->url, t->title,
                 t->pinned, t->id == active_tab_id_,
+                is_split_active() && (t->id == split_tab_id_),
                 t->playing_audio, t->muted,
                 t->estimated_mb, t->state
             });
@@ -1305,12 +1647,12 @@ LRESULT CALLBACK ShellWindow::toast_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPA
         RECT rc{};
         GetClientRect(hwnd, &rc);
 
-        COLORREF bg_col = self->config_.dark_theme ? RGB(25, 28, 38) : RGB(255, 255, 255);
+        COLORREF bg_col = self->config_.dark_theme ? RGB(26, 28, 37) : RGB(255, 255, 255);
         COLORREF fg_col = self->config_.dark_theme ? RGB(236, 238, 244) : RGB(24, 26, 32);
-        COLORREF bd_col = RGB(124, 127, 245);
+        COLORREF bd_col = RGB(139, 142, 248);
 
         HBRUSH bg = CreateSolidBrush(bg_col);
-        HPEN pen = CreatePen(PS_SOLID, 2, bd_col);
+        HPEN pen = CreatePen(PS_SOLID, 1, bd_col);
         HGDIOBJ old_b = SelectObject(hdc, bg);
         HGDIOBJ old_p = SelectObject(hdc, pen);
         int rad = static_cast<int>(18.0f * (self->renderer_.dpi() / 96.0f));
@@ -1346,8 +1688,8 @@ LRESULT CALLBACK ShellWindow::find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        HBRUSH bg = CreateSolidBrush(self->config_.dark_theme ? RGB(27, 29, 39) : RGB(255, 255, 255));
-        HPEN pen = CreatePen(PS_SOLID, 2, RGB(124, 127, 245));
+        HBRUSH bg = CreateSolidBrush(self->config_.dark_theme ? RGB(28, 30, 39) : RGB(255, 255, 255));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(139, 142, 248));
         HGDIOBJ old_b = SelectObject(hdc, bg);
         HGDIOBJ old_p = SelectObject(hdc, pen);
         RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
@@ -1362,13 +1704,139 @@ LRESULT CALLBACK ShellWindow::find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         HDC hdc = reinterpret_cast<HDC>(wp);
         if (self->config_.dark_theme) {
             SetTextColor(hdc, RGB(236, 238, 244));
-            SetBkColor(hdc, RGB(27, 29, 39));
+            SetBkColor(hdc, RGB(28, 30, 39));
             return reinterpret_cast<LRESULT>(self->edit_brush_dark_);
         }
         SetTextColor(hdc, RGB(24, 26, 32));
         SetBkColor(hdc, RGB(255, 255, 255));
         return reinterpret_cast<LRESULT>(self->edit_brush_light_);
     }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK ShellWindow::quick_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto* self = reinterpret_cast<ShellWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    float scale = self->renderer_.dpi() / 96.0f;
+    int hdr_h = static_cast<int>(52.0f * scale);
+    int row_h = static_cast<int>(44.0f * scale);
+
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+
+        bool dark = self->config_.dark_theme;
+        HBRUSH bg = CreateSolidBrush(dark ? RGB(24, 26, 34) : RGB(252, 252, 255));
+        HPEN bd = CreatePen(PS_SOLID, 1, dark ? RGB(66, 70, 92) : RGB(210, 214, 224));
+        HGDIOBJ ob = SelectObject(hdc, bg);
+        HGDIOBJ op = SelectObject(hdc, bd);
+        int rad = static_cast<int>(16.0f * scale);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(bg);
+        DeleteObject(bd);
+
+        // Divider under search box
+        HPEN div = CreatePen(PS_SOLID, 1, dark ? RGB(44, 47, 60) : RGB(228, 231, 238));
+        HGDIOBJ od = SelectObject(hdc, div);
+        MoveToEx(hdc, static_cast<int>(12 * scale), hdr_h - 2, nullptr);
+        LineTo(hdc, rc.right - static_cast<int>(12 * scale), hdr_h - 2);
+        SelectObject(hdc, od);
+        DeleteObject(div);
+
+        SetBkMode(hdc, TRANSPARENT);
+        int max_show = std::min<int>(static_cast<int>(self->quick_items_.size()), 8);
+        for (int i = 0; i < max_show; ++i) {
+            const auto& it = self->quick_items_[static_cast<size_t>(i)];
+            RECT rrc{static_cast<int>(10 * scale), hdr_h + i * row_h + 2,
+                     rc.right - static_cast<int>(10 * scale), hdr_h + (i + 1) * row_h - 2};
+            if (i == self->quick_selected_) {
+                HBRUSH sel = CreateSolidBrush(dark ? RGB(44, 48, 68) : RGB(232, 236, 252));
+                HPEN np = CreatePen(PS_NULL, 0, 0);
+                HGDIOBJ osb = SelectObject(hdc, sel);
+                HGDIOBJ osp = SelectObject(hdc, np);
+                RoundRect(hdc, rrc.left, rrc.top, rrc.right, rrc.bottom, static_cast<int>(10 * scale), static_cast<int>(10 * scale));
+                SelectObject(hdc, osb);
+                SelectObject(hdc, osp);
+                DeleteObject(sel);
+                DeleteObject(np);
+            }
+
+            // Right-side badge (Workspace / State / Bookmark)
+            int badge_w = static_cast<int>(100 * scale);
+            RECT brc{rrc.right - badge_w - static_cast<int>(8 * scale), rrc.top,
+                     rrc.right - static_cast<int>(8 * scale), rrc.bottom};
+            SelectObject(hdc, self->ui_small_font_);
+            SetTextColor(hdc, dark ? RGB(144, 152, 178) : RGB(100, 108, 128));
+            std::wstring wb = utf8_to_wide(it.badge);
+            DrawTextW(hdc, wb.c_str(), static_cast<int>(wb.size()), &brc,
+                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            // Title & URL subtitle
+            RECT trc{rrc.left + static_cast<int>(12 * scale), rrc.top + static_cast<int>(4 * scale),
+                     brc.left - static_cast<int>(8 * scale), rrc.top + static_cast<int>(22 * scale)};
+            SelectObject(hdc, self->ui_bold_font_);
+            SetTextColor(hdc, dark ? RGB(236, 238, 245) : RGB(22, 24, 30));
+            std::wstring wt = utf8_to_wide(it.title);
+            DrawTextW(hdc, wt.c_str(), static_cast<int>(wt.size()), &trc,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            RECT urc{rrc.left + static_cast<int>(12 * scale), rrc.top + static_cast<int>(22 * scale),
+                     brc.left - static_cast<int>(8 * scale), rrc.bottom - static_cast<int>(3 * scale)};
+            SelectObject(hdc, self->ui_small_font_);
+            SetTextColor(hdc, dark ? RGB(126, 134, 154) : RGB(110, 118, 134));
+            std::wstring wu = utf8_to_wide(it.subtitle);
+            DrawTextW(hdc, wu.c_str(), static_cast<int>(wu.size()), &urc,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    if (msg == WM_CTLCOLOREDIT) {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        if (self->config_.dark_theme) {
+            SetTextColor(hdc, RGB(236, 238, 244));
+            SetBkColor(hdc, RGB(28, 30, 39));
+            return reinterpret_cast<LRESULT>(self->edit_brush_dark_);
+        }
+        SetTextColor(hdc, RGB(24, 26, 32));
+        SetBkColor(hdc, RGB(255, 255, 255));
+        return reinterpret_cast<LRESULT>(self->edit_brush_light_);
+    }
+
+    if (msg == WM_COMMAND && HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == self->quick_edit_) {
+        wchar_t buf[512]{};
+        GetWindowTextW(self->quick_edit_, buf, 512);
+        self->refresh_quick_switcher_results(wide_cstr_to_utf8(buf));
+        return 0;
+    }
+
+    if (msg == WM_LBUTTONDOWN) {
+        int y = GET_Y_LPARAM(lp);
+        if (y >= hdr_h) {
+            int idx = (y - hdr_h) / row_h;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            self->execute_quick_switcher(idx, shift);
+        }
+        return 0;
+    }
+
+    if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) {
+        self->toggle_quick_switcher(false);
+        return 0;
+    }
+
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -1390,10 +1858,74 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     float scale = renderer_.dpi() / 96.0f;
 
     switch (msg) {
+        case WM_NCCALCSIZE: {
+            if (wp == TRUE && !fullscreen_) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+                if (IsZoomed(hwnd_)) {
+                    UINT dpi = GetDpiForWindow(hwnd_);
+                    int pad = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    params->rgrc[0].left += pad;
+                    params->rgrc[0].top += pad;
+                    params->rgrc[0].right -= pad;
+                    params->rgrc[0].bottom -= pad;
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_NCHITTEST: {
+            if (fullscreen_) return HTCLIENT;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            RECT wr{};
+            GetWindowRect(hwnd_, &wr);
+            int border_px = static_cast<int>(6.0f * scale);
+
+            if (!IsZoomed(hwnd_)) {
+                bool l = pt.x < wr.left + border_px;
+                bool r = pt.x >= wr.right - border_px;
+                bool t = pt.y < wr.top + border_px;
+                bool b = pt.y >= wr.bottom - border_px;
+                if (t && l) return HTTOPLEFT;
+                if (t && r) return HTTOPRIGHT;
+                if (b && l) return HTBOTTOMLEFT;
+                if (b && r) return HTBOTTOMRIGHT;
+                if (l) return HTLEFT;
+                if (r) return HTRIGHT;
+                if (t) return HTTOP;
+                if (b) return HTBOTTOM;
+            }
+
+            POINT cpt = pt;
+            ScreenToClient(hwnd_, &cpt);
+            float dx = cpt.x / scale;
+            float dy = cpt.y / scale;
+            if (dy < D2DRenderer::kCaptionDip) {
+                HitTarget hit = renderer_.hit_test(dx, dy);
+                if (hit.kind == HitRegionKind::None) {
+                    return HTCAPTION;
+                }
+            }
+            return HTCLIENT;
+        }
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lp) == HTCLIENT) {
+                HitTarget hit = renderer_.hit_test(hover_dip_.x, hover_dip_.y);
+                if (dragging_splitter_ || hit.kind == HitRegionKind::SplitDivider) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            break;
+        }
+
         case WM_MOVE:
             reposition_overlays();
-            if (TabHost* t = active_tab(); t && t->has_controller()) {
-                t->notify_parent_position_changed();
+            for (auto& t : tabs_) {
+                if (t->has_controller() && (t->id == active_tab_id_ || t->id == split_tab_id_)) {
+                    t->notify_parent_position_changed();
+                }
             }
             return 0;
 
@@ -1401,6 +1933,7 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == SIZE_MINIMIZED) {
                 if (toast_hwnd_) ShowWindow(toast_hwnd_, SW_HIDE);
                 if (find_popup_hwnd_) ShowWindow(find_popup_hwnd_, SW_HIDE);
+                if (quick_hwnd_) ShowWindow(quick_hwnd_, SW_HIDE);
             } else {
                 relayout();
             }
@@ -1434,7 +1967,7 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             HDC hdc = reinterpret_cast<HDC>(wp);
             if (config_.dark_theme) {
                 SetTextColor(hdc, RGB(236, 238, 244));
-                SetBkColor(hdc, RGB(27, 29, 39));
+                SetBkColor(hdc, RGB(28, 30, 39));
                 return reinterpret_cast<LRESULT>(edit_brush_dark_);
             }
             SetTextColor(hdc, RGB(24, 26, 32));
@@ -1443,7 +1976,21 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_MOUSEMOVE: {
-            hover_dip_ = D2D1::Point2F(GET_X_LPARAM(lp) / scale, GET_Y_LPARAM(lp) / scale);
+            float dx = GET_X_LPARAM(lp) / scale;
+            float dy = GET_Y_LPARAM(lp) / scale;
+            hover_dip_ = D2D1::Point2F(dx, dy);
+
+            if (dragging_splitter_ && is_split_active()) {
+                RECT rc{};
+                GetClientRect(hwnd_, &rc);
+                float w = (rc.right - rc.left) / scale;
+                float vp_l = config_.sidebar_visible ? (D2DRenderer::kSidebarDip + 4.0f) : 8.0f;
+                float vp_r = std::max(vp_l + 200.0f, w - 8.0f);
+                split_ratio_ = std::clamp((dx - vp_l) / (vp_r - vp_l), 0.25f, 0.75f);
+                relayout();
+                return 0;
+            }
+
             if (!tracking_mouse_) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
                 TrackMouseEvent(&tme);
@@ -1452,6 +1999,14 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             invalidate();
             return 0;
         }
+
+        case WM_LBUTTONUP:
+            if (dragging_splitter_) {
+                dragging_splitter_ = false;
+                ReleaseCapture();
+                return 0;
+            }
+            break;
 
         case WM_MOUSELEAVE:
             tracking_mouse_ = false;
@@ -1557,6 +2112,33 @@ LRESULT CALLBACK ShellWindow::edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp,
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
+        if (id == kSubQuickEdit) {
+            if (wp == VK_DOWN) {
+                if (!self->quick_items_.empty()) {
+                    int lim = std::min<int>(static_cast<int>(self->quick_items_.size()), 8);
+                    self->quick_selected_ = (self->quick_selected_ + 1) % lim;
+                    InvalidateRect(self->quick_hwnd_, nullptr, TRUE);
+                }
+                return 0;
+            }
+            if (wp == VK_UP) {
+                if (!self->quick_items_.empty()) {
+                    int lim = std::min<int>(static_cast<int>(self->quick_items_.size()), 8);
+                    self->quick_selected_ = (self->quick_selected_ - 1 + lim) % lim;
+                    InvalidateRect(self->quick_hwnd_, nullptr, TRUE);
+                }
+                return 0;
+            }
+            if (wp == VK_RETURN) {
+                self->execute_quick_switcher(self->quick_selected_, shift);
+                return 0;
+            }
+            if (wp == VK_ESCAPE) {
+                self->toggle_quick_switcher(false);
+                return 0;
+            }
+        }
+
         if (ctrl && wp == 'A') {
             SendMessageW(hwnd, EM_SETSEL, 0, -1);
             return 0;
@@ -1580,8 +2162,9 @@ LRESULT CALLBACK ShellWindow::edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp,
             else if (TabHost* t = self->active_tab(); t && t->has_controller()) t->focus();
             return 0;
         }
-        if (ctrl && (wp == 'T' || wp == 'W' || wp == 'B' || wp == 'L' || wp == 'F' ||
-                     wp == 'R' || wp == 'D' || (shift && wp == 'S') || wp == VK_TAB)) {
+        if (ctrl && (wp == 'K' || wp == 'N' || wp == 'T' || wp == 'W' || wp == 'B' ||
+                     wp == 'L' || wp == 'F' || wp == 'R' || wp == 'D' ||
+                     (shift && wp == 'S') || (alt && wp == 'S') || wp == VK_TAB)) {
             if (self->handle_shortcut(static_cast<UINT>(wp), ctrl, shift, alt)) return 0;
         }
     }

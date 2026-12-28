@@ -18,10 +18,16 @@ namespace zenlite::win {
 
 enum class HitRegionKind {
     None = 0,
+    CaptionDrag,
+    WinMinimize,
+    WinMaximize,
+    WinClose,
     BtnSidebar,
     BtnBack,
     BtnForward,
     BtnReload,
+    BtnSplitView,
+    BtnQuickSwitch,
     BtnBookmark,
     BtnRamPill,
     BtnShield,
@@ -34,6 +40,7 @@ enum class HitRegionKind {
     BtnNewTab,
     BtnPurge,
     WorkspaceBtn,
+    SplitDivider,
     NtpTile,
     NtpGoBtn
 };
@@ -51,6 +58,7 @@ struct TabRenderItem {
     std::string title;
     bool pinned = false;
     bool active = false;
+    bool in_split = false;
     bool playing_audio = false;
     bool muted = false;
     double estimated_mb = 0.0;
@@ -68,7 +76,10 @@ struct RenderModel {
     bool dark_theme = true;
     std::string accent = "indigo";
     bool sidebar_visible = true;
+    bool maximized = false;
     bool is_ntp = true;
+    bool split_active = false;
+    float split_ratio = 0.5f;
     bool can_back = false;
     bool can_forward = false;
     bool is_loading = false;
@@ -76,8 +87,9 @@ struct RenderModel {
     bool adblock_enabled = true;
     bool engine_running = false;
     double budget_mb = 800.0;
+    std::string active_title;
+    std::string split_title;
     std::string clock_text;
-    std::string toast_text;
     WinMemorySnapshot mem;
 
     int active_tabs = 0;
@@ -94,8 +106,13 @@ struct LayoutMetrics {
     RECT omnibox_edit_px{};
     RECT ntp_edit_px{};
     RECT viewport_px{};
+    RECT split_left_px{};
+    RECT split_right_px{};
+    D2D1_RECT_F split_divider_dip{};
 };
 
+// Authentic Zen Browser single-sidebar Direct2D renderer with crisp geometric vector icons,
+// integrated frameless caption bar, domain-colored monogram badges, and Split View layout.
 class D2DRenderer {
 public:
     D2DRenderer() = default;
@@ -106,17 +123,17 @@ public:
     void set_dpi(float dpi) { dpi_ = dpi; }
     float dpi() const { return dpi_; }
 
-    // Computes pixel rects for child Win32 EDIT controls and WebView2 viewport
-    LayoutMetrics compute_layout(UINT width_px, UINT height_px, bool sidebar_visible) const;
+    LayoutMetrics compute_layout(UINT width_px, UINT height_px, bool sidebar_visible,
+                                 bool split_active = false, float split_ratio = 0.5f) const;
 
-    // Renders the entire browser chrome + Native New Tab Page (when model.is_ntp == true)
     void render(const RenderModel& model);
 
     HitTarget hit_test(float dip_x, float dip_y) const;
     float max_sidebar_scroll() const { return max_sidebar_scroll_; }
 
-    static constexpr float kTopBarDip = 46.0f;
-    static constexpr float kSidebarDip = 252.0f;
+    static constexpr float kCaptionDip = 36.0f;
+    static constexpr float kSidebarDip = 248.0f;
+    static constexpr float kSplitGapDip = 8.0f;
 
 private:
     HWND hwnd_ = nullptr;
@@ -127,6 +144,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_ui_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_bold_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_small_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> font_tiny_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> font_clock_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
 
@@ -134,12 +152,14 @@ private:
     mutable float max_sidebar_scroll_ = 0.0f;
 
     bool ensure_render_target();
-    void draw_text(const std::string& utf8, const Microsoft::WRL::ComPtr<IDWriteTextFormat>& fmt, const D2D1_RECT_F& rc,
-                   const D2D1_COLOR_F& color,
+    void draw_text(const std::string& utf8, const Microsoft::WRL::ComPtr<IDWriteTextFormat>& fmt,
+                   const D2D1_RECT_F& rc, const D2D1_COLOR_F& color,
                    DWRITE_TEXT_ALIGNMENT halign = DWRITE_TEXT_ALIGNMENT_LEADING,
                    DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     void fill_round(const D2D1_RECT_F& rc, float r, const D2D1_COLOR_F& color);
     void stroke_round(const D2D1_RECT_F& rc, float r, const D2D1_COLOR_F& color, float width = 1.0f);
+    void draw_vector_icon(HitRegionKind kind, const D2D1_RECT_F& rc, const D2D1_COLOR_F& color,
+                          bool active_state = false);
     bool point_in_rect(D2D1_POINT_2F pt, const D2D1_RECT_F& rc) const;
 };
 
