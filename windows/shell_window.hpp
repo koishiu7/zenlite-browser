@@ -111,6 +111,7 @@ private:
     float sidebar_scroll_y_ = 0.0f;
     D2D1_POINT_2F hover_dip_{-1.0f, -1.0f};
     bool tracking_mouse_ = false;
+    bool omnibox_select_on_mouseup_ = false;
 
     std::vector<QuickSwitchItem> quick_items_;
     int quick_selected_ = 0;

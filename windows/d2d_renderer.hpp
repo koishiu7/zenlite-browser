@@ -28,6 +28,7 @@ enum class HitRegionKind {
     BtnReload,
     BtnSplitView,
     BtnQuickSwitch,
+    BtnClearUrl,
     BtnBookmark,
     BtnRamPill,
     BtnShield,

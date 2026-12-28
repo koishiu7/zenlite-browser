@@ -123,14 +123,14 @@ LayoutMetrics D2DRenderer::compute_layout(UINT width_px, UINT height_px, bool si
     float w = width_px / scale;
     float h = height_px / scale;
 
-    // Zen Single-Sidebar Omnibox lives cleanly inside the left sidebar (y = 42..72)
-    // When sidebar is collapsed (compact mode), omnibox moves seamlessly into the top caption strip!
+    // Zen Single-Sidebar Omnibox lives cleanly inside the left sidebar (y = 42..74)
+    // Leaves room on right for 1-click Clear (x) + Bookmark star buttons
     if (sidebar_visible) {
-        m.omnibox_edit_px = {to_px(32.0f), to_px(49.0f), to_px(kSidebarDip - 36.0f), to_px(67.0f)};
+        m.omnibox_edit_px = {to_px(30.0f), to_px(48.0f), to_px(kSidebarDip - 56.0f), to_px(68.0f)};
     } else {
         float ol = 148.0f;
         float or_ = std::max(ol + 140.0f, w - 260.0f);
-        m.omnibox_edit_px = {to_px(ol + 22.0f), to_px(9.0f), to_px(or_ - 26.0f), to_px(27.0f)};
+        m.omnibox_edit_px = {to_px(ol + 18.0f), to_px(8.0f), to_px(or_ - 52.0f), to_px(28.0f)};
     }
 
     float vp_l = sidebar_visible ? (kSidebarDip + 4.0f) : 8.0f;
@@ -376,6 +376,25 @@ void D2DRenderer::render(const RenderModel& model) {
         D2D1_RECT_F orc = D2D1::RectF(ol, 5.0f, or_, 31.0f);
         fill_round(orc, 13.0f, omnibox_bg);
         stroke_round(orc, 13.0f, border, 1.0f);
+
+        // 1-click Clear URL 'x' button in compact mode
+        D2D1_RECT_F crc = D2D1::RectF(orc.right - 46.0f, orc.top + 3.0f, orc.right - 26.0f, orc.bottom - 3.0f);
+        hit_targets_.push_back({HitRegionKind::BtnClearUrl, -1, crc});
+        bool chov = point_in_rect(model.hover_dip, crc);
+        if (chov) fill_round(crc, 6.0f, surface_hover);
+        {
+            float cx = (crc.left + crc.right) * 0.5f;
+            float cy = (crc.top + crc.bottom) * 0.5f;
+            brush_->SetColor(chov ? text_pri : text_muted);
+            rt_->DrawLine(D2D1::Point2F(cx - 3.2f, cy - 3.2f), D2D1::Point2F(cx + 3.2f, cy + 3.2f), brush_.Get(), 1.25f);
+            rt_->DrawLine(D2D1::Point2F(cx + 3.2f, cy - 3.2f), D2D1::Point2F(cx - 3.2f, cy + 3.2f), brush_.Get(), 1.25f);
+        }
+
+        D2D1_RECT_F src = D2D1::RectF(orc.right - 25.0f, orc.top + 3.0f, orc.right - 4.0f, orc.bottom - 3.0f);
+        hit_targets_.push_back({HitRegionKind::BtnBookmark, -1, src});
+        if (point_in_rect(model.hover_dip, src)) fill_round(src, 6.0f, surface_hover);
+        draw_text(model.bookmarked ? "★" : "☆", font_small_, src,
+                  model.bookmarked ? rgba(251, 191, 36) : text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
     } else {
         // Subtle active tab title in the top caption area above the webpage (draggable titlebar!)
         std::string cap_title = model.active_title;
@@ -407,10 +426,23 @@ void D2DRenderer::render(const RenderModel& model) {
 
         // Minimalist security dot (emerald for https, muted for ntp)
         brush_->SetColor(model.is_ntp ? text_muted : rgba(52, 211, 153));
-        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(22.0f, 58.0f), 3.0f, 3.0f), brush_.Get());
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(20.0f, 58.0f), 3.0f, 3.0f), brush_.Get());
+
+        // 1-click Clear URL 'x' button inside URL pill
+        D2D1_RECT_F clr_rc = D2D1::RectF(url_rc.right - 46.0f, url_rc.top + 4.0f, url_rc.right - 25.0f, url_rc.bottom - 4.0f);
+        hit_targets_.push_back({HitRegionKind::BtnClearUrl, -1, clr_rc});
+        bool clr_hov = point_in_rect(model.hover_dip, clr_rc);
+        if (clr_hov) fill_round(clr_rc, 6.0f, surface_hover);
+        {
+            float cx = (clr_rc.left + clr_rc.right) * 0.5f;
+            float cy = (clr_rc.top + clr_rc.bottom) * 0.5f;
+            brush_->SetColor(clr_hov ? text_pri : text_muted);
+            rt_->DrawLine(D2D1::Point2F(cx - 3.3f, cy - 3.3f), D2D1::Point2F(cx + 3.3f, cy + 3.3f), brush_.Get(), 1.3f);
+            rt_->DrawLine(D2D1::Point2F(cx + 3.3f, cy - 3.3f), D2D1::Point2F(cx - 3.3f, cy + 3.3f), brush_.Get(), 1.3f);
+        }
 
         // Bookmark star inside URL pill
-        D2D1_RECT_F star_rc = D2D1::RectF(url_rc.right - 26.0f, url_rc.top + 3.0f, url_rc.right - 3.0f, url_rc.bottom - 3.0f);
+        D2D1_RECT_F star_rc = D2D1::RectF(url_rc.right - 24.0f, url_rc.top + 4.0f, url_rc.right - 3.0f, url_rc.bottom - 4.0f);
         hit_targets_.push_back({HitRegionKind::BtnBookmark, -1, star_rc});
         if (point_in_rect(model.hover_dip, star_rc)) fill_round(star_rc, 6.0f, surface_hover);
         draw_text(model.bookmarked ? "★" : "☆", font_small_, star_rc,

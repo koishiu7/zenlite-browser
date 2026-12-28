@@ -1496,6 +1496,12 @@ void ShellWindow::handle_left_click(float dip_x, float dip_y) {
         case HitRegionKind::BtnQuickSwitch:
             toggle_quick_switcher(!quick_visible_);
             break;
+        case HitRegionKind::BtnClearUrl:
+            if (omnibox_edit_) {
+                SetWindowTextW(omnibox_edit_, L"");
+                SetFocus(omnibox_edit_);
+            }
+            break;
         case HitRegionKind::BtnBookmark:
             toggle_bookmark_current();
             break;
@@ -2107,10 +2113,37 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
 LRESULT CALLBACK ShellWindow::edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                                  UINT_PTR id, DWORD_PTR ref_data) {
     auto* self = reinterpret_cast<ShellWindow*>(ref_data);
+
+    // Chrome / Zen Browser style single-click select-all in URL bar!
+    if (id == kSubOmnibox) {
+        if (msg == WM_SETFOCUS) {
+            if ((GetKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                self->omnibox_select_on_mouseup_ = true;
+            }
+        } else if (msg == WM_LBUTTONUP) {
+            LRESULT res = DefSubclassProc(hwnd, msg, wp, lp);
+            if (self->omnibox_select_on_mouseup_) {
+                self->omnibox_select_on_mouseup_ = false;
+                DWORD sel_start = 0, sel_end = 0;
+                SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&sel_start), reinterpret_cast<LPARAM>(&sel_end));
+                if (sel_start == sel_end) {
+                    SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                }
+            }
+            return res;
+        }
+    }
+
     if (msg == WM_KEYDOWN) {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+        // Ctrl+Backspace / Ctrl+Delete inside URL bar immediately clears the entire URL!
+        if (id == kSubOmnibox && ctrl && (wp == VK_BACK || wp == VK_DELETE)) {
+            SetWindowTextW(hwnd, L"");
+            return 0;
+        }
 
         if (id == kSubQuickEdit) {
             if (wp == VK_DOWN) {
