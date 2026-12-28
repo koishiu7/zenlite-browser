@@ -38,7 +38,10 @@ struct WinClosedTab {
 
 class ShellWindow {
 public:
-    explicit ShellWindow(HINSTANCE hinst);
+    ShellWindow(HINSTANCE hinst,
+                const std::string& profile_root_override = "",
+                bool persist_session = true,
+                bool cleanup_profile_on_exit = false);
     ~ShellWindow();
 
     bool create(const std::string& initial_url = "");
@@ -48,18 +51,25 @@ public:
     void open_url_in_new_tab(const std::string& url, bool switch_to = true);
 
     static constexpr const wchar_t* kWindowClass = L"ZenLiteBrowserMainWindow";
+    static constexpr const wchar_t* kToastClass = L"ZenLiteToastOverlay";
+    static constexpr const wchar_t* kFindClass = L"ZenLiteFindOverlay";
 
 private:
     HINSTANCE hinst_ = nullptr;
     HWND hwnd_ = nullptr;
     HWND omnibox_edit_ = nullptr;
     HWND ntp_edit_ = nullptr;
+    HWND toast_hwnd_ = nullptr;
+    HWND find_popup_hwnd_ = nullptr;
     HWND find_edit_ = nullptr;
     HFONT ui_font_ = nullptr;
     HBRUSH edit_brush_dark_ = nullptr;
     HBRUSH edit_brush_light_ = nullptr;
     bool find_visible_ = false;
     bool fullscreen_ = false;
+    bool persist_session_ = true;
+    bool cleanup_profile_on_exit_ = false;
+    std::string temp_profile_dir_;
     WINDOWPLACEMENT prev_placement_{sizeof(WINDOWPLACEMENT)};
 
     Storage storage_;
@@ -93,6 +103,7 @@ private:
     void apply_dwm_attributes();
     void update_fonts_and_controls();
     void relayout();
+    void reposition_overlays();
     void invalidate();
     void sync_edit_controls();
     void restore_or_seed_tabs(const std::string& initial_url);
@@ -126,7 +137,9 @@ private:
 
     // Menus & input
     void show_toast(const std::string& msg);
+    void hide_toast();
     void show_tab_context_menu(int tab_id, POINT screen_pt);
+    void show_bookmarks_menu(POINT screen_pt);
     void show_settings_menu(POINT screen_pt);
     bool handle_shortcut(UINT vkey, bool ctrl, bool shift, bool alt);
     void handle_left_click(float dip_x, float dip_y);
@@ -136,6 +149,8 @@ private:
 
     // Window procedures
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK toast_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK find_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                                UINT_PTR id, DWORD_PTR ref_data);

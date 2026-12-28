@@ -946,7 +946,7 @@ void BrowserWindow::build_ui() {
 }
 
 void BrowserWindow::restore_or_seed_tabs(const std::string& initial_url) {
-    if (config_.restore_session && initial_url.empty()) {
+    if (config_.restore_session) {
         auto saved = storage_.load_session();
         if (!saved.empty()) {
             int active_id = -1;
@@ -956,6 +956,10 @@ void BrowserWindow::restore_or_seed_tabs(const std::string& initial_url) {
                 // Restore ALL tabs in hibernated (0 MB) state first!
                 int id = create_tab(st.url, false, st.pinned, safe_ws, nullptr, st.title);
                 if (st.active) active_id = id;
+            }
+            if (!initial_url.empty()) {
+                create_tab(resolve_input_to_url(initial_url), true, false, active_workspace_id_);
+                return;
             }
             if (active_id < 0 && !tabs_.empty()) active_id = tabs_.back()->id;
             if (active_id >= 0) {

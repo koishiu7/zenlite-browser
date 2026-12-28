@@ -1,0 +1,2 @@
+#define IDI_ZENLITE 101
+IDI_ZENLITE ICON "zenlite.ico"

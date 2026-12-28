@@ -129,6 +129,7 @@ jobs:
               > release-files/SHA256SUMS.txt
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
             release-files/zenlite-linux-x86_64.tar.gz \
             release-files/zenlite-windows-x86_64.zip \
             release-files/SHA256SUMS.txt \

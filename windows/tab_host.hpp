@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace zenlite::win {
@@ -69,9 +70,11 @@ public:
     void focus();
 
     // T0 -> T1: hides WebView and calls ICoreWebView2_3::TrySuspend (instant resume)
-    bool freeze();
+    bool freeze(std::function<void()> on_state_changed = nullptr);
     // T1 -> T0: calls Resume() and shows WebView
     void resume(bool make_visible);
+    // Live-update Edge tracking prevention level on active webview
+    void set_tracking_prevention(bool strict);
     // Audio-playing background tab: drops MemoryUsageTargetLevel to LOW without suspending
     void set_low_memory_target(bool low);
     // T0/T1 -> T2: closes Controller so renderer process exits cleanly (0 MB RAM)
@@ -90,6 +93,7 @@ public:
     void clear_find();
 
 private:
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller_;
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     bool creating_ = false;

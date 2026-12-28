@@ -44,6 +44,7 @@ TabHost::TabHost(int tab_id, int ws_id, const std::string& initial_url,
 }
 
 TabHost::~TabHost() {
+    *alive_ = false;
     if (controller_) {
         controller_->Close();
         controller_.Reset();
@@ -356,7 +357,7 @@ void TabHost::focus() {
     if (controller_) controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
 
-bool TabHost::freeze() {
+bool TabHost::freeze(std::function<void()> on_state_changed) {
     if (!controller_ || !webview_ || state != TabLifecycleState::Active) return false;
     if (playing_audio && !muted) return false;
 
@@ -367,13 +368,24 @@ bool TabHost::freeze() {
     ComPtr<ICoreWebView2_3> wv3;
     if (FAILED(webview_.As(&wv3))) return false;
 
+    auto alive = alive_;
     HRESULT hr = wv3->TrySuspend(
         Callback<ICoreWebView2TrySuspendCompletedHandler>(
-            [this](HRESULT res, BOOL successful) -> HRESULT {
+            [this, alive, cb = std::move(on_state_changed)](HRESULT res, BOOL successful) -> HRESULT {
+                if (!*alive) return S_OK;
                 if (SUCCEEDED(res) && successful) {
-                    state = TabLifecycleState::Frozen;
-                    frozen_since_sec = static_cast<int64_t>(std::time(nullptr));
+                    if (controller_) {
+                        state = TabLifecycleState::Frozen;
+                        frozen_since_sec = static_cast<int64_t>(std::time(nullptr));
+                    }
+                } else {
+                    // Roll back if WebView2 declined suspension (e.g. active media/worker)
+                    if (controller_ && state == TabLifecycleState::Frozen) {
+                        state = TabLifecycleState::Active;
+                        frozen_since_sec = 0;
+                    }
                 }
+                if (cb) cb();
                 return S_OK;
             }).Get());
     if (SUCCEEDED(hr)) {
@@ -382,6 +394,22 @@ bool TabHost::freeze() {
         return true;
     }
     return false;
+}
+
+void TabHost::set_tracking_prevention(bool strict) {
+    if (!webview_) return;
+    ComPtr<ICoreWebView2_13> wv13;
+    if (SUCCEEDED(webview_.As(&wv13))) {
+        ComPtr<ICoreWebView2Profile> prof;
+        if (SUCCEEDED(wv13->get_Profile(&prof)) && prof) {
+            ComPtr<ICoreWebView2Profile3> prof3;
+            if (SUCCEEDED(prof.As(&prof3))) {
+                prof3->put_PreferredTrackingPreventionLevel(
+                    strict ? COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT
+                           : COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED);
+            }
+        }
+    }
 }
 
 void TabHost::resume(bool make_visible) {
@@ -543,13 +571,14 @@ void TabHost::clear_find() {
 
 void TabHost::capture_scroll_async() {
     if (!webview_) return;
+    auto alive = alive_;
     webview_->ExecuteScript(
         L"Math.round(window.scrollY || 0).toString()",
         Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-            [this](HRESULT hr, LPCWSTR result) -> HRESULT {
+            [this, alive](HRESULT hr, LPCWSTR result) -> HRESULT {
+                if (!*alive) return S_OK;
                 if (SUCCEEDED(hr) && result) {
                     std::string s = wide_cstr_to_utf8(result);
-                    // Result is JSON-quoted e.g. "420"
                     s.erase(std::remove(s.begin(), s.end(), '"'), s.end());
                     int y = std::atoi(s.c_str());
                     if (y >= 0) ghost_history.update_current_scroll(y);

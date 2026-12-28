@@ -95,9 +95,9 @@ LayoutMetrics D2DRenderer::compute_layout(UINT width_px, UINT height_px, bool si
     float w = width_px / scale;
     float h = height_px / scale;
 
-    // Top bar omnibox sits between nav buttons (x=150) and right controls (w - 220)
+    // Top bar omnibox sits between nav buttons (x=158) and right controls (w - 266)
     float omni_l = 158.0f;
-    float omni_r = std::max(omni_l + 140.0f, w - 228.0f);
+    float omni_r = std::max(omni_l + 140.0f, w - 266.0f);
     m.omnibox_edit_px = {to_px(omni_l + 24.0f), to_px(13.0f), to_px(omni_r - 30.0f), to_px(33.0f)};
 
     float vp_l = sidebar_visible ? (kSidebarDip + 6.0f) : 8.0f;
@@ -187,7 +187,7 @@ void D2DRenderer::render(const RenderModel& model) {
 
     // Pill Omnibox
     float omni_l = 158.0f;
-    float omni_r = std::max(omni_l + 140.0f, w - 228.0f);
+    float omni_r = std::max(omni_l + 140.0f, w - 266.0f);
     D2D1_RECT_F omni_rc = D2D1::RectF(omni_l, 7.0f, omni_r, 39.0f);
     fill_round(omni_rc, 16.0f, omnibox_bg);
     stroke_round(omni_rc, 16.0f, border, 1.0f);
@@ -201,8 +201,8 @@ void D2DRenderer::render(const RenderModel& model) {
     draw_text(model.bookmarked ? "★" : "☆", font_bold_, star_rc,
               model.bookmarked ? rgba(251, 191, 36) : text_sec, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    // Right controls: RAM Pill, Shield, Settings
-    D2D1_RECT_F ram_rc = D2D1::RectF(w - 218.0f, 8.0f, w - 92.0f, 38.0f);
+    // Right controls: RAM Pill, Shield, Bookmarks/History Menu, Settings
+    D2D1_RECT_F ram_rc = D2D1::RectF(w - 256.0f, 8.0f, w - 130.0f, 38.0f);
     hit_targets_.push_back({HitRegionKind::BtnRamPill, -1, ram_rc});
     bool ram_hov = point_in_rect(model.hover_dip, ram_rc);
     fill_round(ram_rc, 15.0f, ram_hov ? acc_soft : surface);
@@ -210,7 +210,8 @@ void D2DRenderer::render(const RenderModel& model) {
     std::string ram_lbl = "⚡ " + format_memory_mb_core(model.mem.total_browser_mb);
     draw_text(ram_lbl, font_small_, ram_rc, ram_hov ? acc : text_pri, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    draw_icon_btn(w - 82.0f, HitRegionKind::BtnShield, "🛡", true, model.adblock_enabled);
+    draw_icon_btn(w - 120.0f, HitRegionKind::BtnShield, "🛡", true, model.adblock_enabled);
+    draw_icon_btn(w - 82.0f, HitRegionKind::BtnBookmarksMenu, "★", true, false);
     draw_icon_btn(w - 44.0f, HitRegionKind::BtnSettings, "≡", true, false);
 
     // === 2. Left Zen Sidebar ===
@@ -260,13 +261,18 @@ void D2DRenderer::render(const RenderModel& model) {
         draw_text("TABS", font_small_, D2D1::RectF(14.0f, y, kSidebarDip - 10.0f, y + 18.0f), text_muted);
         y += 20.0f;
 
-        // Reserve bottom 134 dip for Memory HUD Card + Workspaces Bar
-        float list_bottom = std::max(y + 40.0f, h - 134.0f);
+        // Reserve bottom 172 dip: pinned "+ 新建标签页" (36) + Memory HUD (78) + Workspaces (30) + gaps
+        float list_bottom = std::max(y + 40.0f, h - 172.0f);
+        float list_view_h = std::max(1.0f, list_bottom - y);
+        float content_h = static_cast<float>(normal.size()) * 37.0f;
+        max_sidebar_scroll_ = std::max(0.0f, content_h - list_view_h);
+        float clamped_scroll = std::clamp(model.sidebar_scroll_y, 0.0f, max_sidebar_scroll_);
+
         rt_->PushAxisAlignedClip(D2D1::RectF(0.0f, y, kSidebarDip, list_bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-        float ty = y - model.sidebar_scroll_y;
+        float ty = y - clamped_scroll;
         for (const TabRenderItem* t : normal) {
-            D2D1_RECT_F rrc = D2D1::RectF(10.0f, ty, kSidebarDip - 10.0f, ty + 34.0f);
+            D2D1_RECT_F rrc = D2D1::RectF(10.0f, ty, kSidebarDip - 14.0f, ty + 34.0f);
             bool hov = point_in_rect(model.hover_dip, rrc);
             if (rrc.bottom >= y && rrc.top <= list_bottom) {
                 hit_targets_.push_back({HitRegionKind::TabItem, t->id, rrc});
@@ -314,17 +320,24 @@ void D2DRenderer::render(const RenderModel& model) {
             ty += 37.0f;
         }
 
-        // "+ 新标签页" button
-        D2D1_RECT_F new_rc = D2D1::RectF(10.0f, ty + 4.0f, kSidebarDip - 10.0f, ty + 36.0f);
-        if (new_rc.top <= list_bottom) {
-            hit_targets_.push_back({HitRegionKind::BtnNewTab, -1, new_rc});
-            bool nhov = point_in_rect(model.hover_dip, new_rc);
-            if (nhov) fill_round(new_rc, 9.0f, surface);
-            stroke_round(new_rc, 9.0f, nhov ? acc_border : border, 1.0f);
-            draw_text("+  新建标签页", font_ui_, new_rc, nhov ? text_pri : text_sec,
-                      DWRITE_TEXT_ALIGNMENT_CENTER);
+        // Subtle scrollbar thumb when tab list overflows
+        if (max_sidebar_scroll_ > 0.5f) {
+            float thumb_h = std::max(24.0f, list_view_h * (list_view_h / content_h));
+            float scroll_ratio = clamped_scroll / max_sidebar_scroll_;
+            float thumb_y = y + scroll_ratio * (list_view_h - thumb_h);
+            fill_round(D2D1::RectF(kSidebarDip - 6.0f, thumb_y, kSidebarDip - 2.0f, thumb_y + thumb_h),
+                       2.0f, rgba(160, 170, 195, 0.35f));
         }
         rt_->PopAxisAlignedClip();
+
+        // Pinned "+ 新建标签页" button (always visible above Memory HUD!)
+        D2D1_RECT_F new_rc = D2D1::RectF(10.0f, h - 166.0f, kSidebarDip - 10.0f, h - 134.0f);
+        hit_targets_.push_back({HitRegionKind::BtnNewTab, -1, new_rc});
+        bool nhov = point_in_rect(model.hover_dip, new_rc);
+        if (nhov) fill_round(new_rc, 9.0f, surface);
+        stroke_round(new_rc, 9.0f, nhov ? acc_border : border, 1.0f);
+        draw_text("+  新建标签页", font_ui_, new_rc, nhov ? text_pri : text_sec,
+                  DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // Memory HUD Card
         D2D1_RECT_F mem_rc = D2D1::RectF(10.0f, h - 126.0f, kSidebarDip - 10.0f, h - 48.0f);
@@ -449,15 +462,6 @@ void D2DRenderer::render(const RenderModel& model) {
         D2D1_RECT_F hrc = D2D1::RectF(cx - 270.0f, cy + 136.0f, cx + 270.0f, cy + 164.0f);
         fill_round(hrc, 14.0f, surface);
         draw_text(hint.str(), font_small_, hrc, text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
-
-    // === 5. Floating Toast ===
-    if (!model.toast_text.empty()) {
-        float cx = (vp_l + vp_r) * 0.5f;
-        D2D1_RECT_F trc = D2D1::RectF(cx - 210.0f, vp_b - 48.0f, cx + 210.0f, vp_b - 16.0f);
-        fill_round(trc, 16.0f, card_bg);
-        stroke_round(trc, 16.0f, acc_border, 1.2f);
-        draw_text(model.toast_text, font_bold_, trc, text_pri, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     HRESULT hr = rt_->EndDraw();

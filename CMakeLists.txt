@@ -43,6 +43,7 @@ if(WIN32)
             windows/tab_host.cpp
             windows/d2d_renderer.cpp
             windows/shell_window.cpp
+            windows/zenlite.rc
             windows/app.manifest
         )
         target_include_directories(ZenLite PRIVATE

@@ -25,6 +25,7 @@ enum class HitRegionKind {
     BtnBookmark,
     BtnRamPill,
     BtnShield,
+    BtnBookmarksMenu,
     BtnSettings,
     TabItem,
     TabClose,
@@ -112,6 +113,7 @@ public:
     void render(const RenderModel& model);
 
     HitTarget hit_test(float dip_x, float dip_y) const;
+    float max_sidebar_scroll() const { return max_sidebar_scroll_; }
 
     static constexpr float kTopBarDip = 46.0f;
     static constexpr float kSidebarDip = 252.0f;
@@ -129,6 +131,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
 
     mutable std::vector<HitTarget> hit_targets_;
+    mutable float max_sidebar_scroll_ = 0.0f;
 
     bool ensure_render_target();
     void draw_text(const std::string& utf8, const Microsoft::WRL::ComPtr<IDWriteTextFormat>& fmt, const D2D1_RECT_F& rc,
