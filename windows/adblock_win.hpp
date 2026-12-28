@@ -4,8 +4,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <WebView2.h>
+#include <objbase.h>
 #include <wrl.h>
+#include <WebView2.h>
 
 #include <string>
 #include <vector>

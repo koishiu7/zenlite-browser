@@ -129,7 +129,7 @@ void D2DRenderer::stroke_round(const D2D1_RECT_F& rc, float r, const D2D1_COLOR_
     rt_->DrawRoundedRectangle(D2D1::RoundedRect(rc, r, r), brush_.Get(), width);
 }
 
-void D2DRenderer::draw_text(const std::string& utf8, IDWriteTextFormat* fmt, const D2D1_RECT_F& rc,
+void D2DRenderer::draw_text(const std::string& utf8, const Microsoft::WRL::ComPtr<IDWriteTextFormat>& fmt, const D2D1_RECT_F& rc,
                             const D2D1_COLOR_F& color,
                             DWRITE_TEXT_ALIGNMENT halign, DWRITE_PARAGRAPH_ALIGNMENT valign) {
     if (!fmt || utf8.empty()) return;
@@ -137,7 +137,7 @@ void D2DRenderer::draw_text(const std::string& utf8, IDWriteTextFormat* fmt, con
     fmt->SetTextAlignment(halign);
     fmt->SetParagraphAlignment(valign);
     brush_->SetColor(color);
-    rt_->DrawTextW(w.c_str(), static_cast<UINT32>(w.size()), fmt, rc, brush_.Get(),
+    rt_->DrawTextW(w.c_str(), static_cast<UINT32>(w.size()), fmt.Get(), rc, brush_.Get(),
                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
@@ -444,7 +444,7 @@ void D2DRenderer::render(const RenderModel& model) {
         std::ostringstream hint;
         hint << "⚡ " << (model.engine_running ? "WebView2 按需运行中" : "0 WebView2 进程待机中")
              << " · 当前 " << format_memory_mb_core(model.mem.total_browser_mb)
-             << " · 系统内存 " << static_cast<int>(model.mem.sys_used_percent())
+             << " · 系统内存 " << static_cast<int>(model.mem.sys_used_percent)
              << "% · Ctrl+Shift+S 一键释放";
         D2D1_RECT_F hrc = D2D1::RectF(cx - 270.0f, cy + 136.0f, cx + 270.0f, cy + 164.0f);
         fill_round(hrc, 14.0f, surface);

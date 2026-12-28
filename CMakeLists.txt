@@ -15,7 +15,7 @@ target_include_directories(zenlite_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core)
 enable_testing()
 
 if(WIN32)
-    target_compile_definitions(zenlite_core PUBLIC NOMINMAX UNICODE _UNICODE)
+    target_compile_definitions(zenlite_core PUBLIC NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(zenlite_core PRIVATE /W3 /utf-8)
     target_link_libraries(zenlite_core PUBLIC shell32 ole32)
 
@@ -49,7 +49,7 @@ if(WIN32)
             ${CMAKE_CURRENT_SOURCE_DIR}/windows
             "${WEBVIEW2_DIR}/build/native/include"
         )
-        target_compile_definitions(ZenLite PRIVATE NOMINMAX UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
+        target_compile_definitions(ZenLite PRIVATE NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
         target_compile_options(ZenLite PRIVATE /W3 /utf-8 /O2)
         target_link_libraries(ZenLite PRIVATE
             zenlite_core

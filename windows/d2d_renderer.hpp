@@ -131,7 +131,7 @@ private:
     mutable std::vector<HitTarget> hit_targets_;
 
     bool ensure_render_target();
-    void draw_text(const std::string& utf8, IDWriteTextFormat* fmt, const D2D1_RECT_F& rc,
+    void draw_text(const std::string& utf8, const Microsoft::WRL::ComPtr<IDWriteTextFormat>& fmt, const D2D1_RECT_F& rc,
                    const D2D1_COLOR_F& color,
                    DWRITE_TEXT_ALIGNMENT halign = DWRITE_TEXT_ALIGNMENT_LEADING,
                    DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
