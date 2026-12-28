@@ -4,11 +4,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <shlobj.h>
+#else
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -16,6 +26,37 @@ namespace zenlite {
 
 namespace {
 
+#ifdef _WIN32
+std::string utf8_from_wide(const std::wstring& w) {
+    if (w.empty()) return "";
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return "";
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring wide_from_utf8(const std::string& s) {
+    if (s.empty()) return L"";
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return L"";
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+std::string get_known_folder_utf8(REFKNOWNFOLDERID rfid, const char* fallback_env) {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(rfid, 0, nullptr, &raw)) && raw) {
+        std::wstring ws(raw);
+        CoTaskMemFree(raw);
+        return utf8_from_wide(ws) + "\\ZenLite";
+    }
+    const char* env = std::getenv(fallback_env);
+    if (env && env[0] != '\0') return std::string(env) + "\\ZenLite";
+    return ".\\ZenLite";
+}
+#else
 std::string get_xdg_dir(const char* env_var, const std::string& fallback_subpath) {
     const char* val = std::getenv(env_var);
     if (val && val[0] != '\0') {
@@ -25,24 +66,31 @@ std::string get_xdg_dir(const char* env_var, const std::string& fallback_subpath
     std::string base = home ? std::string(home) : "/tmp";
     return base + "/" + fallback_subpath + "/zenlite";
 }
+#endif
 
 } // namespace
 
 Storage::Storage(const std::string& root_override) {
     if (!root_override.empty()) {
-        config_dir_ = root_override + "/config";
-        data_dir_ = root_override + "/data";
-        cache_dir_ = root_override + "/cache";
+        config_dir_ = (fs::path(root_override) / "config").string();
+        data_dir_ = (fs::path(root_override) / "data").string();
+        cache_dir_ = (fs::path(root_override) / "cache").string();
     } else {
+#ifdef _WIN32
+        config_dir_ = get_known_folder_utf8(FOLDERID_RoamingAppData, "APPDATA");
+        data_dir_ = get_known_folder_utf8(FOLDERID_LocalAppData, "LOCALAPPDATA");
+        cache_dir_ = (fs::path(data_dir_) / "Cache").string();
+#else
         config_dir_ = get_xdg_dir("XDG_CONFIG_HOME", ".config");
         data_dir_ = get_xdg_dir("XDG_DATA_HOME", ".local/share");
         cache_dir_ = get_xdg_dir("XDG_CACHE_HOME", ".cache");
+#endif
     }
 
     std::error_code ec;
-    fs::create_directories(config_dir_, ec);
-    fs::create_directories(data_dir_, ec);
-    fs::create_directories(cache_dir_, ec);
+    fs::create_directories(fs::path(config_dir_), ec);
+    fs::create_directories(fs::path(data_dir_), ec);
+    fs::create_directories(fs::path(cache_dir_), ec);
 }
 
 std::string Storage::sanitize_field(const std::string& s) {
@@ -54,6 +102,36 @@ std::string Storage::sanitize_field(const std::string& s) {
 }
 
 bool Storage::write_file_atomic(const std::string& path, const std::string& content) {
+#ifdef _WIN32
+    std::wstring wpath = wide_from_utf8(path);
+    std::wstring wtmp = wpath + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    HANDLE h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    const char* p = content.data();
+    size_t remaining = content.size();
+    while (remaining > 0) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, nullptr) || written == 0) {
+            CloseHandle(h);
+            DeleteFileW(wtmp.c_str());
+            return false;
+        }
+        p += written;
+        remaining -= written;
+    }
+    FlushFileBuffers(h);
+    CloseHandle(h);
+
+    if (!MoveFileExW(wtmp.c_str(), wpath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(wtmp.c_str());
+        return false;
+    }
+    return true;
+#else
     std::string tmp = path + ".tmp." + std::to_string(getpid());
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return false;
@@ -79,15 +157,17 @@ bool Storage::write_file_atomic(const std::string& path, const std::string& cont
         return false;
     }
     return true;
+#endif
 }
 
 BrowserConfig Storage::load_config() const {
     BrowserConfig cfg;
-    std::ifstream f(config_dir_ + "/config.ini");
+    std::ifstream f(fs::path(config_dir_) / "config.ini");
     if (!f.is_open()) return cfg;
 
     std::string line;
     while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         auto pos = line.find('=');
         if (pos == std::string::npos) continue;
         std::string k = line.substr(0, pos);
@@ -152,12 +232,12 @@ void Storage::save_config(const BrowserConfig& cfg) const {
     f << "max_awake_tabs=" << cfg.max_awake_tabs << "\n";
     f << "idle_sleep_seconds=" << cfg.idle_sleep_seconds << "\n";
     f << "search_engine=" << sanitize_field(cfg.search_engine) << "\n";
-    write_file_atomic(config_dir_ + "/config.ini", f.str());
+    write_file_atomic((fs::path(config_dir_) / "config.ini").string(), f.str());
 }
 
 std::vector<Bookmark> Storage::load_bookmarks() const {
     std::vector<Bookmark> list;
-    std::ifstream f(config_dir_ + "/bookmarks.tsv");
+    std::ifstream f(fs::path(config_dir_) / "bookmarks.tsv");
     if (!f.is_open()) {
         list = {
             {"GitHub", "https://github.com"},
@@ -170,6 +250,7 @@ std::vector<Bookmark> Storage::load_bookmarks() const {
 
     std::string line;
     while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         auto tab = line.find('\t');
         if (tab == std::string::npos) continue;
         Bookmark b;
@@ -185,7 +266,7 @@ void Storage::save_bookmarks(const std::vector<Bookmark>& bookmarks) const {
     for (const auto& b : bookmarks) {
         f << sanitize_field(b.url) << '\t' << sanitize_field(b.title) << '\n';
     }
-    write_file_atomic(config_dir_ + "/bookmarks.tsv", f.str());
+    write_file_atomic((fs::path(config_dir_) / "bookmarks.tsv").string(), f.str());
 }
 
 bool Storage::is_bookmarked(const std::vector<Bookmark>& bookmarks, const std::string& url) const {
@@ -197,11 +278,12 @@ bool Storage::is_bookmarked(const std::vector<Bookmark>& bookmarks, const std::s
 
 std::vector<HistoryEntry> Storage::load_history() const {
     std::vector<HistoryEntry> list;
-    std::ifstream f(data_dir_ + "/history.tsv");
+    std::ifstream f(fs::path(data_dir_) / "history.tsv");
     if (!f.is_open()) return list;
 
     std::string line;
     while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         auto t1 = line.find('\t');
         if (t1 == std::string::npos) continue;
         auto t2 = line.find('\t', t1 + 1);
@@ -220,7 +302,7 @@ void Storage::save_history(const std::vector<HistoryEntry>& history) const {
     for (const auto& h : history) {
         f << h.timestamp << '\t' << sanitize_field(h.url) << '\t' << sanitize_field(h.title) << '\n';
     }
-    write_file_atomic(data_dir_ + "/history.tsv", f.str());
+    write_file_atomic((fs::path(data_dir_) / "history.tsv").string(), f.str());
 }
 
 void Storage::append_history(std::vector<HistoryEntry>& history, const std::string& title, const std::string& url) const {
@@ -248,11 +330,12 @@ void Storage::clear_history(std::vector<HistoryEntry>& history) const {
 
 std::vector<SessionTab> Storage::load_session() const {
     std::vector<SessionTab> list;
-    std::ifstream f(config_dir_ + "/session.tsv");
+    std::ifstream f(fs::path(config_dir_) / "session.tsv");
     if (!f.is_open()) return list;
 
     std::string line;
     while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         std::vector<std::string> parts;
         size_t start = 0;
@@ -287,7 +370,7 @@ void Storage::save_session(const std::vector<SessionTab>& tabs) const {
           << sanitize_field(t.url) << '\t'
           << sanitize_field(t.title) << '\n';
     }
-    write_file_atomic(config_dir_ + "/session.tsv", f.str());
+    write_file_atomic((fs::path(config_dir_) / "session.tsv").string(), f.str());
 }
 
 } // namespace zenlite

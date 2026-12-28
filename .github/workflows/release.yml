@@ -30,45 +30,107 @@ jobs:
             libwebkitgtk-6.0-dev \
             libssl-dev
 
-      - name: Run core unit tests
+      - name: Run core unit tests (Make)
         run: make test
 
-      - name: Build release binary
+      - name: Build release binary (Make)
         run: |
           make -j"$(nproc)"
           strip --strip-unneeded zenlite
           ls -lh zenlite
 
-      - name: Verify CMake build
+      - name: Verify CMake build & CTest
         run: |
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(nproc)"
           ctest --test-dir build --output-on-failure
 
-      - name: Package release archive
+      - name: Package Linux archive
         run: |
           mkdir -p dist/zenlite-linux-x86_64
           cp zenlite zenlite.desktop README.md LICENSE dist/zenlite-linux-x86_64/
           tar -czf dist/zenlite-linux-x86_64.tar.gz -C dist zenlite-linux-x86_64
-          (cd dist && sha256sum zenlite-linux-x86_64.tar.gz > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum zenlite-linux-x86_64.tar.gz > SHA256SUMS-linux.txt)
+          cat dist/SHA256SUMS-linux.txt
 
-      - name: Upload build artifact
+      - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: zenlite-linux-x86_64
           path: |
             dist/zenlite-linux-x86_64.tar.gz
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS-linux.txt
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  build-windows:
+    name: Windows x86_64 (MSVC 2022 + WebView2)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Microsoft.Web.WebView2 SDK via NuGet
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Web.WebView2 -OutputDirectory packages
+          $wv2 = Get-ChildItem packages -Directory -Filter "Microsoft.Web.WebView2*" | Select-Object -First 1
+          if (-not $wv2) { throw "WebView2 NuGet package not found" }
+          echo "WEBVIEW2_DIR=$($wv2.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure & Build ZenLite-Win (Release)
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 "-DWEBVIEW2_DIR=$env:WEBVIEW2_DIR"
+          cmake --build build --config Release --parallel
+
+      - name: Run core unit tests (CTest)
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Windows portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\zenlite-windows-x86_64 | Out-Null
+          Copy-Item build\Release\ZenLite.exe dist\zenlite-windows-x86_64\
+          Copy-Item README.md, LICENSE dist\zenlite-windows-x86_64\
+          Get-Item dist\zenlite-windows-x86_64\ZenLite.exe | Format-Table Name, Length -AutoSize
+          Compress-Archive -Path dist\zenlite-windows-x86_64 -DestinationPath dist\zenlite-windows-x86_64.zip -Force
+          $hash = (Get-FileHash dist\zenlite-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  zenlite-windows-x86_64.zip" | Out-File -Encoding ascii dist\SHA256SUMS-windows.txt
+          Get-Content dist\SHA256SUMS-windows.txt
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenlite-windows-x86_64
+          path: |
+            dist/zenlite-windows-x86_64.zip
+            dist/SHA256SUMS-windows.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-linux, build-windows ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Combine checksums & create Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mkdir -p release-files
+          cp artifacts/zenlite-linux-x86_64/zenlite-linux-x86_64.tar.gz release-files/
+          cp artifacts/zenlite-windows-x86_64/zenlite-windows-x86_64.zip release-files/
+          cat artifacts/zenlite-linux-x86_64/SHA256SUMS-linux.txt \
+              artifacts/zenlite-windows-x86_64/SHA256SUMS-windows.txt \
+              > release-files/SHA256SUMS.txt
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" \
-            dist/zenlite-linux-x86_64.tar.gz \
-            dist/SHA256SUMS.txt \
+            release-files/zenlite-linux-x86_64.tar.gz \
+            release-files/zenlite-windows-x86_64.zip \
+            release-files/SHA256SUMS.txt \
             --title "ZenLite Browser ${TAG}" \
             --generate-notes

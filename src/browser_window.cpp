@@ -22,7 +22,6 @@ namespace zenlite {
 
 namespace {
 
-constexpr const char* kNewTabUrl = "zenlite://newtab";
 constexpr const char* kPwdWorld = "zenlite_pwd_world";
 constexpr const char* kEcoWorld = "zenlite_eco_world";
 

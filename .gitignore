@@ -1,10 +1,14 @@
-# Compiled binaries & object files
-zenlite
+# Build artifacts
 *.o
+zenlite
+zenlite_tests
+ZenLite.exe
 build/
-cmake-build-*/
+dist/
+packages/
 
-# Logs & temporary files
-*.log
-*.tmp
+# Editor / OS
+.vscode/
+.idea/
 .DS_Store
+Thumbs.db

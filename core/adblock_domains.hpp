@@ -1,0 +1,72 @@
+#pragma once
+
+#include <array>
+
+namespace zenlite {
+
+// Shared ad, analytics, and telemetry domains blocked at the network layer
+// on both Linux (WebKit Content Blocker DFA) and Windows (WebView2 WebResourceRequestedFilter).
+inline constexpr std::array<const char*, 60> kBlockedAdDomains = {
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "adnxs.com",
+    "adsrvr.org",
+    "amazon-adsystem.com",
+    "criteo.com",
+    "criteo.net",
+    "outbrain.com",
+    "taboola.com",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "casalemedia.com",
+    "bidswitch.net",
+    "indexww.com",
+    "smartadserver.com",
+    "sharethrough.com",
+    "hotjar.com",
+    "fullstory.com",
+    "logrocket.io",
+    "mixpanel.com",
+    "segment.io",
+    "segment.com",
+    "amplitude.com",
+    "clarity.ms",
+    "newrelic.com",
+    "nr-data.net",
+    "sentry.io",
+    "datadoghq.com",
+    "bugsnag.com",
+    "quantserve.com",
+    "scorecardresearch.com",
+    "connect.facebook.net",
+    "pixel.facebook.com",
+    "ads.twitter.com",
+    "analytics.tiktok.com",
+    "bat.bing.com",
+    "ads.linkedin.com",
+    "snap.licdn.com",
+    "pos.baidu.com",
+    "hm.baidu.com",
+    "cpro.baidu.com",
+    "eclick.baidu.com",
+    "cnzz.com",
+    "umeng.com",
+    "mmstat.com",
+    "tanx.com",
+    "alimama.com",
+    "gdt.qq.com",
+    "beacon.qq.com",
+    "trace.qq.com",
+    "pangolin-sdk-toutiao.com",
+    "byteoversea.com",
+    "x.jd.com"
+};
+
+} // namespace zenlite
