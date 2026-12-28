@@ -231,7 +231,7 @@ bool ShellWindow::create(const std::string& initial_url) {
     restore_or_seed_tabs(initial_url);
     relayout();
 
-    SetTimer(hwnd_, kTimerMemory, 2500, nullptr);
+    SetTimer(hwnd_, kTimerMemory, 5000, nullptr);
     SetTimer(hwnd_, kTimerClock, 15000, nullptr);
     // Reclaim one-time Direct2D/DirectWrite init pages so cold-start NTP drops to < 10 MB!
     SetTimer(hwnd_, kTimerStartupTrim, 1800, nullptr);

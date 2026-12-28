@@ -214,6 +214,14 @@ void D2DRenderer::render(const RenderModel& model) {
     draw_icon_btn(w - 82.0f, HitRegionKind::BtnBookmarksMenu, "★", true, false);
     draw_icon_btn(w - 44.0f, HitRegionKind::BtnSettings, "≡", true, false);
 
+    // Sleek loading progress bar along top edge of viewport when page is loading
+    if (model.is_loading) {
+        float vp_left = model.sidebar_visible ? (kSidebarDip + 8.0f) : 10.0f;
+        float vp_right = std::max(vp_left + 80.0f, w - 10.0f);
+        D2D1_RECT_F lrc = D2D1::RectF(vp_left, kTopBarDip - 2.5f, vp_left + (vp_right - vp_left) * 0.65f, kTopBarDip);
+        fill_round(lrc, 1.5f, acc);
+    }
+
     // === 2. Left Zen Sidebar ===
     if (model.sidebar_visible) {
         D2D1_RECT_F sb_rc = D2D1::RectF(0.0f, kTopBarDip, kSidebarDip, h);

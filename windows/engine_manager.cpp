@@ -53,11 +53,12 @@ void EngineManager::start_create(MemoryProfile profile, bool with_extra_args) {
     options->put_AllowSingleSignOnUsingOSPrimaryAccount(FALSE);
 
     if (with_extra_args) {
-        std::wstring args = L"--disable-background-networking";
+        // Keep full V8 JIT & DNS/TLS preconnect for native Edge-class page load speed;
+        // disable SmartScreen cloud URL lookups (major multi-second stall on proxied/CN networks)
+        // and limit disk cache bloat.
+        std::wstring args = L"--disable-features=msSmartScreenProtection,msWebOOUI";
         if (profile == MemoryProfile::Extreme) {
-            args += L" --renderer-process-limit=3 --js-flags=--lite-mode";
-        } else if (profile == MemoryProfile::Balanced) {
-            args += L" --renderer-process-limit=4";
+            args += L" --disk-cache-size=52428800";
         }
         options->put_AdditionalBrowserArguments(args.c_str());
     }

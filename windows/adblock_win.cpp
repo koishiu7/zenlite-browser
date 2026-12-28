@@ -1,8 +1,7 @@
 #include "adblock_win.hpp"
 #include "win_utils.hpp"
-#include "../core/adblock_domains.hpp"
 
-#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 
@@ -14,69 +13,55 @@ namespace zenlite::win {
 
 namespace {
 
+// Focused list of heavy display-ad networks for L2 WebResourceRequested filtering.
+// Analytics & third-party trackers are handled natively at zero IPC cost by L1
+// (Edge Tracking Prevention STRICT) inside Chromium's C++ network thread.
+constexpr std::array<const char*, 12> kFastWinAdDomains = {
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "criteo.com",
+    "taboola.com",
+    "outbrain.com",
+    "adnxs.com",
+    "amazon-adsystem.com",
+    "pos.baidu.com",
+    "cpro.baidu.com",
+    "tanx.com",
+    "gdt.qq.com"
+};
+
+// Zero-MutationObserver lightweight script:
+// Avoids continuous DOM subtree scanning on heavy React/SPA apps (Jira, GitHub, etc.).
 constexpr const wchar_t* kWinEcoAndCosmeticScript = LR"JS(
 (function() {
   if (window.__zenliteWinInit) return;
   window.__zenliteWinInit = true;
 
-  // Cosmetic hiding of common ad slots
   try {
     var st = document.createElement('style');
     st.textContent = "iframe[src*='doubleclick'],iframe[src*='googlesyndication'],ins.adsbygoogle,div[id^='google_ads_'],div[id^='div-gpt-ad'],[data-ad-slot],.adsbygoogle{display:none!important;}";
     (document.head || document.documentElement).appendChild(st);
   } catch (e) {}
 
-  function tuneImg(img) {
-    if (!img || img.nodeType !== 1) return;
-    if (!img.hasAttribute('loading')) img.setAttribute('loading', 'lazy');
-    if (!img.hasAttribute('decoding')) img.setAttribute('decoding', 'async');
-  }
-  function tuneVideo(v) {
-    if (!v || v.nodeType !== 1) return;
-    if (v.paused && !v.autoplay && (!v.preload || v.preload === 'auto')) {
-      v.preload = 'metadata';
+  function applyOneShot() {
+    var imgs = document.getElementsByTagName('img');
+    for (var i = 0; i < imgs.length; i++) {
+      if (!imgs[i].hasAttribute('loading')) imgs[i].setAttribute('loading', 'lazy');
+      if (!imgs[i].hasAttribute('decoding')) imgs[i].setAttribute('decoding', 'async');
     }
-  }
-  function applyLazy(root) {
-    var scope = root || document;
-    if (!scope.getElementsByTagName) return;
-    var imgs = scope.getElementsByTagName('img');
-    for (var i = 0; i < imgs.length; i++) tuneImg(imgs[i]);
-    var vids = scope.getElementsByTagName('video');
-    for (var j = 0; j < vids.length; j++) tuneVideo(vids[j]);
-  }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function() { applyLazy(document); }, { once: true });
-  } else {
-    applyLazy(document);
+    var vids = document.getElementsByTagName('video');
+    for (var j = 0; j < vids.length; j++) {
+      if (vids[j].paused && !vids[j].autoplay && (!vids[j].preload || vids[j].preload === 'auto')) {
+        vids[j].preload = 'metadata';
+      }
+    }
   }
 
-  var pending = [];
-  var timer = null;
-  function flush() {
-    timer = null;
-    var batch = pending;
-    pending = [];
-    for (var i = 0; i < batch.length; i++) {
-      var n = batch[i];
-      if (!n || n.nodeType !== 1) continue;
-      if (n.tagName === 'IMG') tuneImg(n);
-      else if (n.tagName === 'VIDEO') tuneVideo(n);
-      else applyLazy(n);
-    }
-  }
-  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-    var obs = new MutationObserver(function(muts) {
-      if (pending.length > 200) return;
-      for (var i = 0; i < muts.length; i++) {
-        var added = muts[i].addedNodes;
-        for (var j = 0; j < added.length; j++) {
-          if (added[j].nodeType === 1) pending.push(added[j]);
-        }
-      }
-      if (pending.length && !timer) timer = setTimeout(flush, 250);
-    });
-    obs.observe(document.documentElement, { childList: true, subtree: true });
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applyOneShot, { once: true });
+  } else {
+    applyOneShot();
   }
 
   document.addEventListener('visibilitychange', function() {
@@ -94,8 +79,8 @@ constexpr const wchar_t* kWinEcoAndCosmeticScript = LR"JS(
 } // namespace
 
 AdBlockWin::AdBlockWin(const std::string& config_dir) {
-    domains_.reserve(kBlockedAdDomains.size() + 16);
-    for (const char* d : kBlockedAdDomains) {
+    domains_.reserve(kFastWinAdDomains.size() + 8);
+    for (const char* d : kFastWinAdDomains) {
         domains_.push_back(utf8_to_wide(d));
     }
     load_custom_domains((fs::path(config_dir) / "adblock_custom.txt").string());
@@ -121,7 +106,7 @@ void AdBlockWin::attach_to_webview(ICoreWebView2Environment* env,
                                    bool /*eco_mode*/) const {
     if (!env || !webview) return;
 
-    // L1: Enable built-in Edge Tracking Prevention (STRICT) via ICoreWebView2Profile3
+    // L1: Built-in Edge Tracking Prevention (STRICT) runs natively in C++ network thread (zero IPC!)
     ComPtr<ICoreWebView2_13> wv13;
     if (SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&wv13)))) {
         ComPtr<ICoreWebView2Profile> profile;
@@ -135,18 +120,15 @@ void AdBlockWin::attach_to_webview(ICoreWebView2Environment* env,
         }
     }
 
-    // Inject lightweight SPA memory-saver & cosmetic ad-hiding script
+    // One-shot cosmetic hiding + lazy media script (no continuous MutationObserver)
     webview->AddScriptToExecuteOnDocumentCreated(kWinEcoAndCosmeticScript, nullptr);
 
     if (!enabled) return;
 
-    // L2: Register browser-process URL filters only for blocked ad/tracker domains
-    // (non-matching requests incur ZERO IPC callback overhead!)
+    // L2: Fast 12-domain display-ad filter (1 wildcard per domain -> 10x fewer COM IPC calls!)
     for (const auto& dom : domains_) {
-        std::wstring p1 = L"*://*." + dom + L"/*";
-        std::wstring p2 = L"*://" + dom + L"/*";
-        webview->AddWebResourceRequestedFilter(p1.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-        webview->AddWebResourceRequestedFilter(p2.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        std::wstring pat = L"*://*" + dom + L"/*";
+        webview->AddWebResourceRequestedFilter(pat.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     }
 
     ComPtr<ICoreWebView2Environment> env_ref(env);
@@ -156,12 +138,12 @@ void AdBlockWin::attach_to_webview(ICoreWebView2Environment* env,
             [env_ref](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                 args->get_ResourceContext(&ctx);
-                // Never block top-level document navigations if user deliberately visits a domain
                 if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) {
                     return S_OK;
                 }
                 ComPtr<ICoreWebView2WebResourceResponse> resp;
-                if (SUCCEEDED(env_ref->CreateWebResourceResponse(nullptr, 204, L"No Content", L"", &resp)) && resp) {
+                if (SUCCEEDED(env_ref->CreateWebResourceResponse(
+                        nullptr, 200, L"OK", L"Content-Type: text/plain", &resp)) && resp) {
                     args->put_Response(resp.Get());
                 }
                 return S_OK;

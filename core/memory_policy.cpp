@@ -31,12 +31,12 @@ bool can_discard(const TabPolicyInput& t, const MemoryPolicyConfig& cfg, bool ur
 PressureLevel classify_pressure(const MemoryPolicySnapshot& snap, const MemoryPolicyConfig& cfg) {
     if (cfg.sys_oom_guard) {
         if (snap.os_low_memory_event ||
-            snap.sys_used_percent >= 93.0 ||
+            snap.sys_used_percent >= 94.0 ||
             snap.sys_commit_percent >= 95.0 ||
             (snap.sys_available_mb > 0.0 && snap.sys_available_mb < 512.0)) {
             return PressureLevel::Critical;
         }
-        if (snap.sys_used_percent >= 88.0 || snap.sys_commit_percent >= 90.0) {
+        if (snap.sys_used_percent >= 90.0 || snap.sys_commit_percent >= 92.0) {
             return PressureLevel::Moderate;
         }
     }
@@ -45,7 +45,7 @@ PressureLevel classify_pressure(const MemoryPolicySnapshot& snap, const MemoryPo
         return PressureLevel::Moderate;
     }
 
-    if ((cfg.sys_oom_guard && snap.sys_used_percent >= 80.0) ||
+    if ((cfg.sys_oom_guard && snap.sys_used_percent >= 85.0) ||
         (cfg.browser_budget_mb > 0.0 && snap.browser_mb >= cfg.browser_budget_mb * 0.90)) {
         return PressureLevel::Mild;
     }
@@ -136,7 +136,8 @@ PolicyDecision evaluate_memory_policy(const MemoryPolicySnapshot& snap,
 
     if (out.level == PressureLevel::Mild) {
         for (const auto& t : tabs) {
-            if (can_freeze(t)) {
+            // 15s grace period so rapid A<->B tab switching never triggers freeze/resume thrash
+            if (can_freeze(t) && (snap.now_sec - t.last_active_sec >= 15)) {
                 scheduled_freeze.insert(t.id);
                 out.actions.push_back({PolicyActionKind::FreezeTab, t.id});
             } else if (!t.is_active && t.state == TabLifecycleState::Active && is_audible_bg(t)) {
