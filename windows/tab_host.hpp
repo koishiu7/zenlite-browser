@@ -67,6 +67,7 @@ public:
 
     void set_bounds(RECT bounds);
     void set_visible(bool visible);
+    void notify_parent_position_changed();
     void focus();
 
     // T0 -> T1: hides WebView and calls ICoreWebView2_3::TrySuspend (instant resume)
@@ -98,6 +99,8 @@ private:
     Microsoft::WRL::ComPtr<ICoreWebView2> webview_;
     bool creating_ = false;
     bool pending_visible_ = false;
+    bool suspend_in_flight_ = false;
+    bool resume_requested_while_suspending_ = false;
     bool low_memory_target_ = false;
     bool navigating_from_ghost_ = false;
     int pending_restore_scroll_y_ = 0;

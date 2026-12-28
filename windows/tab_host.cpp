@@ -239,6 +239,39 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                         }).Get(),
                     &tok);
 
+                // Auto-recover from Renderer/GPU/Browser process crashes (prevents permanent black screen!)
+                auto alive_pf = alive_;
+                webview_->add_ProcessFailed(
+                    Callback<ICoreWebView2ProcessFailedEventHandler>(
+                        [this, alive_pf, cbs](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                            if (!*alive_pf) return S_OK;
+                            COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+                            args->get_ProcessFailedKind(&kind);
+                            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                                discard();
+                                if (cbs.on_toast) cbs.on_toast("⚠ WebView2 进程已重启，点击标签即可恢复");
+                            } else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED) {
+                                // Kick D3D compositor swapchain repaint
+                                if (controller_ && pending_visible_) {
+                                    RECT b = last_bounds_;
+                                    if (b.right - b.left > 4) {
+                                        RECT nudged = b;
+                                        nudged.right -= 1;
+                                        controller_->put_Bounds(nudged);
+                                        controller_->put_Bounds(b);
+                                    }
+                                    controller_->NotifyParentWindowPositionChanged();
+                                }
+                            } else {
+                                // Renderer exited or unresponsive -> reload cleanly
+                                if (sender && pending_visible_) sender->Reload();
+                                if (cbs.on_toast) cbs.on_toast("⚠ 页面渲染进程异常，已自动重新加载");
+                            }
+                            if (cbs.on_state_changed) cbs.on_state_changed(id);
+                            return S_OK;
+                        }).Get(),
+                    &tok);
+
                 // Audio tracking (ICoreWebView2_8)
                 ComPtr<ICoreWebView2_8> wv8;
                 if (SUCCEEDED(webview_.As(&wv8))) {
@@ -353,12 +386,17 @@ void TabHost::set_visible(bool visible) {
     if (controller_) controller_->put_IsVisible(visible ? TRUE : FALSE);
 }
 
+void TabHost::notify_parent_position_changed() {
+    if (controller_) controller_->NotifyParentWindowPositionChanged();
+}
+
 void TabHost::focus() {
     if (controller_) controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
 
 bool TabHost::freeze(std::function<void()> on_state_changed) {
     if (!controller_ || !webview_ || state != TabLifecycleState::Active) return false;
+    if (pending_visible_ || suspend_in_flight_) return false;
     if (playing_audio && !muted) return false;
 
     capture_scroll_async();
@@ -368,32 +406,43 @@ bool TabHost::freeze(std::function<void()> on_state_changed) {
     ComPtr<ICoreWebView2_3> wv3;
     if (FAILED(webview_.As(&wv3))) return false;
 
+    suspend_in_flight_ = true;
+    resume_requested_while_suspending_ = false;
+
     auto alive = alive_;
     HRESULT hr = wv3->TrySuspend(
         Callback<ICoreWebView2TrySuspendCompletedHandler>(
             [this, alive, cb = std::move(on_state_changed)](HRESULT res, BOOL successful) -> HRESULT {
                 if (!*alive) return S_OK;
-                if (SUCCEEDED(res) && successful) {
-                    if (controller_) {
-                        state = TabLifecycleState::Frozen;
-                        frozen_since_sec = static_cast<int64_t>(std::time(nullptr));
+                suspend_in_flight_ = false;
+
+                // Critical race guard: if user switched back to this tab while TrySuspend
+                // was in-flight, immediately resume and repaint instead of leaving it black!
+                if (resume_requested_while_suspending_ || pending_visible_) {
+                    resume_requested_while_suspending_ = false;
+                    if (controller_ && webview_) {
+                        state = TabLifecycleState::Frozen; // Force full Resume + repaint kick
+                        resume(pending_visible_);
                     }
-                } else {
-                    // Roll back if WebView2 declined suspension (e.g. active media/worker)
-                    if (controller_ && state == TabLifecycleState::Frozen) {
-                        state = TabLifecycleState::Active;
-                        frozen_since_sec = 0;
-                    }
+                    if (cb) cb();
+                    return S_OK;
+                }
+
+                if (SUCCEEDED(res) && successful && controller_) {
+                    state = TabLifecycleState::Frozen;
+                    frozen_since_sec = static_cast<int64_t>(std::time(nullptr));
+                } else if (controller_ && state == TabLifecycleState::Frozen) {
+                    state = TabLifecycleState::Active;
+                    frozen_since_sec = 0;
                 }
                 if (cb) cb();
                 return S_OK;
             }).Get());
-    if (SUCCEEDED(hr)) {
-        state = TabLifecycleState::Frozen;
-        frozen_since_sec = static_cast<int64_t>(std::time(nullptr));
-        return true;
+    if (FAILED(hr)) {
+        suspend_in_flight_ = false;
+        return false;
     }
-    return false;
+    return true;
 }
 
 void TabHost::set_tracking_prevention(bool strict) {
@@ -414,20 +463,42 @@ void TabHost::set_tracking_prevention(bool strict) {
 
 void TabHost::resume(bool make_visible) {
     if (!controller_ || !webview_) return;
-    if (state == TabLifecycleState::Frozen) {
-        ComPtr<ICoreWebView2_3> wv3;
-        if (SUCCEEDED(webview_.As(&wv3))) {
+    pending_visible_ = make_visible;
+
+    if (suspend_in_flight_) {
+        resume_requested_while_suspending_ = true;
+    }
+
+    bool was_suspended = (state == TabLifecycleState::Frozen);
+    ComPtr<ICoreWebView2_3> wv3;
+    if (SUCCEEDED(webview_.As(&wv3))) {
+        BOOL is_susp = FALSE;
+        if (SUCCEEDED(wv3->get_IsSuspended(&is_susp)) && is_susp) {
+            was_suspended = true;
             wv3->Resume();
         }
-        state = TabLifecycleState::Active;
-        frozen_since_sec = 0;
     }
+
+    state = TabLifecycleState::Active;
+    frozen_since_sec = 0;
+
     if (low_memory_target_) {
         set_low_memory_target(false);
     }
     last_active_sec = static_cast<int64_t>(std::time(nullptr));
+
+    // Set visibility AFTER Resume() per Microsoft WebView2 lifecycle docs, then kick D3D compositor
     set_bounds(last_bounds_);
     set_visible(make_visible);
+    if (make_visible) {
+        if (was_suspended && (last_bounds_.right - last_bounds_.left > 4)) {
+            RECT nudged = last_bounds_;
+            nudged.right -= 1;
+            controller_->put_Bounds(nudged);
+            controller_->put_Bounds(last_bounds_);
+        }
+        controller_->NotifyParentWindowPositionChanged();
+    }
 }
 
 void TabHost::set_low_memory_target(bool low) {
@@ -452,6 +523,8 @@ bool TabHost::discard() {
     }
     webview_.Reset();
     creating_ = false;
+    suspend_in_flight_ = false;
+    resume_requested_while_suspending_ = false;
     is_loading = false;
     playing_audio = false;
     low_memory_target_ = false;

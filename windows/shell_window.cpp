@@ -362,6 +362,9 @@ void ShellWindow::relayout() {
         if (t->has_controller()) {
             t->set_bounds(m.viewport_px);
             t->set_visible(t->id == active_tab_id_ && !is_ntp);
+            if (t->id == active_tab_id_ && !is_ntp) {
+                t->notify_parent_position_changed();
+            }
         }
     }
     reposition_overlays();
@@ -1389,6 +1392,9 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_MOVE:
             reposition_overlays();
+            if (TabHost* t = active_tab(); t && t->has_controller()) {
+                t->notify_parent_position_changed();
+            }
             return 0;
 
         case WM_SIZE:
