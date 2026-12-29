@@ -49,13 +49,13 @@ struct MemoryPolicyConfig {
     bool sys_oom_guard = true;
 
     static MemoryPolicyConfig windows_extreme() {
-        return {450.0, 3, 30, 300, 120, false, true};
+        return {320.0, 2, 20, 120, 60, false, true};
     }
     static MemoryPolicyConfig windows_balanced() {
-        return {800.0, 6, 60, 900, 600, false, true};
+        return {500.0, 4, 30, 300, 300, false, true};
     }
     static MemoryPolicyConfig windows_relaxed() {
-        return {1400.0, 0, 300, 1800, 0, false, true};
+        return {950.0, 6, 120, 900, 600, false, true};
     }
 
     static MemoryPolicyConfig linux_extreme() {

@@ -112,6 +112,7 @@ private:
     D2D1_POINT_2F hover_dip_{-1.0f, -1.0f};
     bool tracking_mouse_ = false;
     bool omnibox_select_on_mouseup_ = false;
+    bool was_minimized_ = false;
 
     std::vector<QuickSwitchItem> quick_items_;
     int quick_selected_ = 0;
@@ -154,6 +155,10 @@ private:
     void navigate_active(const std::string& raw_input);
     void toggle_bookmark_current();
     void deep_purge_memory();
+    void trim_all_working_sets();
+    void redraw_edit_controls();
+    void open_downloads_ui();
+    void open_downloads_folder();
     void stop_engine_if_idle(bool force = false);
     void toggle_fullscreen(bool enter);
     void toggle_find_bar(bool show);

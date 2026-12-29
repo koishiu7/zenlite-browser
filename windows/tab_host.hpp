@@ -90,6 +90,8 @@ public:
     void toggle_mute();
     void adjust_zoom(double delta, bool reset = false);
     void open_devtools();
+    bool open_downloads_dialog();
+    static std::wstring downloads_dir();
     void find_in_page(const std::string& query, bool backward = false);
     void clear_find();
 

@@ -316,17 +316,22 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                                     CoTaskMemFree(suggested);
                                 }
                                 fs::path dl_dir(get_downloads_dir());
-                                fs::path dest = dl_dir / utf8_to_wide(fname);
+                                std::error_code ec;
+                                fs::create_directories(dl_dir, ec);
+                                fs::path base(utf8_to_wide(fname));
+                                fs::path dest = dl_dir / base;
                                 int suffix = 1;
                                 while (fs::exists(dest)) {
-                                    dest = dl_dir / (dest.stem().wstring() + L"_" +
-                                                     std::to_wstring(suffix++) + dest.extension().wstring());
+                                    dest = dl_dir / (base.stem().wstring() + L"_" +
+                                                     std::to_wstring(suffix++) + base.extension().wstring());
                                 }
                                 args->put_ResultFilePath(dest.c_str());
-                                args->put_Handled(TRUE);
+                                // Keep WebView2's built-in lightweight Download Dialog visible (zero extra host RAM)
+                                // so the user gets live progress, cancel, "Open file", and "Show in folder".
                                 has_active_download = true;
+                                std::string final_name = wide_to_utf8(dest.filename().wstring());
                                 if (cbs.on_toast) {
-                                    cbs.on_toast("↓ 开始下载: " + wide_to_utf8(dest.filename().wstring()));
+                                    cbs.on_toast("↓ 开始下载: " + final_name + " → Downloads");
                                 }
 
                                 ComPtr<ICoreWebView2DownloadOperation> op;
@@ -334,7 +339,7 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                                     EventRegistrationToken dtok{};
                                     op->add_StateChanged(
                                         Callback<ICoreWebView2StateChangedEventHandler>(
-                                            [this, alive, cbs, name = wide_to_utf8(dest.filename().wstring())](
+                                            [this, alive, cbs, name = final_name](
                                                 ICoreWebView2DownloadOperation* dop, IUnknown*) -> HRESULT {
                                                 if (!*alive) return S_OK;
                                                 COREWEBVIEW2_DOWNLOAD_STATE st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
@@ -342,7 +347,9 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                                                 if (st != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS) {
                                                     has_active_download = false;
                                                     if (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && cbs.on_toast) {
-                                                        cbs.on_toast("✓ 下载完成: " + name);
+                                                        cbs.on_toast("✓ 下载完成: " + name + " (已存至 Downloads)");
+                                                    } else if (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && cbs.on_toast) {
+                                                        cbs.on_toast("⚠ 下载已中断或取消: " + name);
                                                     }
                                                 }
                                                 return S_OK;
@@ -413,6 +420,8 @@ bool TabHost::freeze(std::function<void()> on_state_changed) {
     if (pending_visible_ || suspend_in_flight_) return false;
     if (playing_audio && !muted) return false;
 
+    // Trigger immediate V8/Blink GC & cache purge before freezing so frozen RAM stays minimal.
+    set_low_memory_target(true);
     capture_scroll_async();
     controller_->put_IsVisible(FALSE);
     pending_visible_ = false;
@@ -644,6 +653,19 @@ void TabHost::adjust_zoom(double delta, bool reset) {
 
 void TabHost::open_devtools() {
     if (webview_) webview_->OpenDevToolsWindow();
+}
+
+bool TabHost::open_downloads_dialog() {
+    if (!webview_) return false;
+    ComPtr<ICoreWebView2_9> wv9;
+    if (SUCCEEDED(webview_.As(&wv9))) {
+        return SUCCEEDED(wv9->OpenDefaultDownloadDialog());
+    }
+    return false;
+}
+
+std::wstring TabHost::downloads_dir() {
+    return get_downloads_dir();
 }
 
 void TabHost::find_in_page(const std::string& query, bool backward) {

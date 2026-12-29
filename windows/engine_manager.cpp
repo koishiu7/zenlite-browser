@@ -55,11 +55,16 @@ void EngineManager::start_create(MemoryProfile profile, bool with_extra_args) {
 
     if (with_extra_args) {
         // Keep full V8 JIT & DNS/TLS preconnect for native Edge-class page load speed;
-        // disable SmartScreen cloud URL lookups (major multi-second stall on proxied/CN networks)
-        // and limit disk cache bloat.
-        std::wstring args = L"--disable-features=msSmartScreenProtection,msWebOOUI";
+        // disable SmartScreen cloud URL stalls, throttle background JS timers quickly after load,
+        // avoid GPU shader disk cache bloat, and cap HTTP disk cache size.
+        std::wstring args =
+            L"--disable-features=msSmartScreenProtection,msWebOOUI "
+            L"--enable-features=QuickIntensiveWakeUpThrottlingAfterLoading "
+            L"--disable-gpu-shader-disk-cache";
         if (profile == MemoryProfile::Extreme) {
-            args += L" --disk-cache-size=52428800";
+            args += L" --disk-cache-size=33554432";
+        } else if (profile == MemoryProfile::Balanced) {
+            args += L" --disk-cache-size=67108864";
         }
         options->put_AdditionalBrowserArguments(args.c_str());
     }

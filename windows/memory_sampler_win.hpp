@@ -48,6 +48,9 @@ public:
     // Trims host process working set (EmptyWorkingSet).
     static void trim_host_working_set();
 
+    // Trims host + WebView2 child process working sets (EmptyWorkingSet) to reclaim clean/stale pages immediately.
+    static void trim_working_sets(const std::vector<DWORD>& webview_pids);
+
 private:
     HANDLE low_mem_handle_ = nullptr;
     static double query_process_mb(DWORD pid);

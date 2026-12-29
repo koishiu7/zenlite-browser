@@ -118,4 +118,19 @@ void MemorySamplerWin::trim_host_working_set() {
     K32EmptyWorkingSet(GetCurrentProcess());
 }
 
+void MemorySamplerWin::trim_working_sets(const std::vector<DWORD>& webview_pids) {
+    K32EmptyWorkingSet(GetCurrentProcess());
+    DWORD self_pid = GetCurrentProcessId();
+    std::unordered_set<DWORD> seen;
+    seen.insert(self_pid);
+    for (DWORD pid : webview_pids) {
+        if (pid == 0 || !seen.insert(pid).second) continue;
+        HANDLE h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (h) {
+            K32EmptyWorkingSet(h);
+            CloseHandle(h);
+        }
+    }
+}
+
 } // namespace zenlite::win

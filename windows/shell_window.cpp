@@ -4,6 +4,7 @@
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -53,6 +54,8 @@ constexpr UINT kCmdSearchDdg = 2020;
 constexpr UINT kCmdSearchGoogle = 2021;
 constexpr UINT kCmdSearchBing = 2022;
 constexpr UINT kCmdSearchBaidu = 2023;
+constexpr UINT kCmdDownloadsDialog = 2027;
+constexpr UINT kCmdDownloadsFolder = 2028;
 constexpr UINT kCmdNewWindow = 2029;
 constexpr UINT kCmdDeepPurge = 2030;
 constexpr UINT kCmdStopEngine = 2031;
@@ -619,6 +622,7 @@ void ShellWindow::activate_tab(int tab_id) {
 
     if (TabHost* prev = active_tab(); prev && prev->id != tab_id && prev->id != split_tab_id_ && prev->has_controller()) {
         prev->set_visible(false);
+        prev->set_low_memory_target(true);
         prev->last_active_sec = static_cast<int64_t>(std::time(nullptr));
     }
 
@@ -697,6 +701,7 @@ void ShellWindow::toggle_split_view(int target_tab_id) {
 void ShellWindow::close_split_view() {
     if (TabHost* st = split_tab(); st && st->has_controller()) {
         st->set_visible(false);
+        st->set_low_memory_target(true);
     }
     split_tab_id_ = -1;
     relayout();
@@ -884,10 +889,59 @@ void ShellWindow::toggle_bookmark_current() {
     invalidate();
 }
 
+void ShellWindow::trim_all_working_sets() {
+    MemorySamplerWin::trim_host_working_set();
+    auto alive = alive_;
+    engine_.query_processes([alive](WebViewProcessSnapshot proc_snap) {
+        if (!alive->load() || proc_snap.all_pids.empty()) return;
+        std::thread([pids = std::move(proc_snap.all_pids)]() {
+            MemorySamplerWin::trim_working_sets(pids);
+        }).detach();
+    });
+}
+
+void ShellWindow::redraw_edit_controls() {
+    auto refresh = [](HWND h) {
+        if (h && IsWindow(h)) {
+            InvalidateRect(h, nullptr, TRUE);
+            UpdateWindow(h);
+        }
+    };
+    refresh(omnibox_edit_);
+    refresh(ntp_edit_);
+    refresh(find_edit_);
+    refresh(quick_edit_);
+    refresh(toast_hwnd_);
+    refresh(find_popup_hwnd_);
+    refresh(quick_hwnd_);
+}
+
+void ShellWindow::open_downloads_folder() {
+    std::wstring dir = TabHost::downloads_dir();
+    ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void ShellWindow::open_downloads_ui() {
+    // Prefer WebView2's built-in lightweight Download Dialog on active/live tab (0 extra RAM)
+    if (TabHost* cur = active_tab(); cur && cur->open_downloads_dialog()) {
+        return;
+    }
+    for (auto& t : tabs_) {
+        if (t->open_downloads_dialog()) return;
+    }
+    // Zero-WebView fallback: open system Downloads folder directly without starting WebView2
+    open_downloads_folder();
+    show_toast("已打开下载文件夹 (Downloads)");
+}
+
 void ShellWindow::deep_purge_memory() {
     int discarded = 0;
     for (auto& t : tabs_) {
-        if (t->id == active_tab_id_ || t->id == split_tab_id_) continue;
+        if (t->id == active_tab_id_ || t->id == split_tab_id_) {
+            // Trigger immediate V8/Blink GC & cache drop on visible tabs without losing state
+            t->set_low_memory_target(true);
+            continue;
+        }
         if (t->playing_audio && !t->muted) {
             t->set_low_memory_target(true);
             continue;
@@ -897,11 +951,11 @@ void ShellWindow::deep_purge_memory() {
     }
 
     stop_engine_if_idle(/*force=*/true);
-    MemorySamplerWin::trim_host_working_set();
+    trim_all_working_sets();
 
     show_toast(discarded > 0
-                   ? ("已休眠释放 " + std::to_string(discarded) + " 个后台标签并压缩工作集")
-                   : "已压缩宿主工作集并释放闲置内存");
+                   ? ("已休眠释放 " + std::to_string(discarded) + " 个后台标签并深度压缩进程内存")
+                   : "已触发页面 GC 并深度压缩全部进程工作集");
     invalidate();
     trigger_memory_sample();
 }
@@ -1170,7 +1224,7 @@ void ShellWindow::apply_policy_decision(const PolicyDecision& decision, const Wi
     }
 
     if (stop_eng) engine_.stop_engine();
-    if (trim_host) MemorySamplerWin::trim_host_working_set();
+    if (trim_host) trim_all_working_sets();
 
     if (pressure_reclaim && (discarded > 0 || frozen > 0)) {
         last_reclaim_sec_ = now;
@@ -1298,13 +1352,15 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
     auto check_flag = [](bool b) -> UINT { return MF_STRING | (b ? MF_CHECKED : MF_UNCHECKED); };
 
     AppendMenuW(menu, MF_STRING, kCmdNewWindow, L"新建独立窗口 (Ctrl+N)");
+    AppendMenuW(menu, MF_STRING, kCmdDownloadsDialog, L"下载列表 (Ctrl+J)");
+    AppendMenuW(menu, MF_STRING, kCmdDownloadsFolder, L"打开下载文件夹 (Downloads)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, check_flag(config_.memory_profile == MemoryProfile::Extreme),
-                kCmdProfExtreme, L"极致省内存 (<=450 MB / 3页)");
+                kCmdProfExtreme, L"极致省内存 (<=320 MB / 2页)");
     AppendMenuW(menu, check_flag(config_.memory_profile == MemoryProfile::Balanced),
-                kCmdProfBalanced, L"均衡模式 (<=800 MB / 6页)");
+                kCmdProfBalanced, L"均衡模式 (<=500 MB / 4页)");
     AppendMenuW(menu, check_flag(config_.memory_profile == MemoryProfile::Relaxed),
-                kCmdProfRelaxed, L"流畅模式 (<=1.4 GB / 不限)");
+                kCmdProfRelaxed, L"流畅模式 (<=950 MB / 6页)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, check_flag(config_.sys_oom_guard), kCmdToggleOomGuard, L"系统高内存自动保护 (RAM>=90%)");
     AppendMenuW(menu, check_flag(config_.adblock_enabled), kCmdToggleAdblock, L"广告与追踪器拦截 (Strict + 域名)");
@@ -1324,20 +1380,24 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
 
     switch (cmd) {
         case kCmdNewWindow: launch_new_window(); break;
+        case kCmdDownloadsDialog: open_downloads_ui(); break;
+        case kCmdDownloadsFolder: open_downloads_folder(); break;
         case kCmdProfExtreme:
             config_.memory_profile = MemoryProfile::Extreme;
             storage_.save_config(config_);
-            show_toast("已切换为极致省内存策略 (<=450 MB)");
+            show_toast("已切换为极致省内存策略 (<=320 MB / 最多 2 活页)");
+            trigger_memory_sample();
             break;
         case kCmdProfBalanced:
             config_.memory_profile = MemoryProfile::Balanced;
             storage_.save_config(config_);
-            show_toast("已切换为均衡策略 (<=800 MB)");
+            show_toast("已切换为均衡策略 (<=500 MB / 最多 4 活页)");
+            trigger_memory_sample();
             break;
         case kCmdProfRelaxed:
             config_.memory_profile = MemoryProfile::Relaxed;
             storage_.save_config(config_);
-            show_toast("已切换为流畅策略 (<=1.4 GB)");
+            show_toast("已切换为流畅策略 (<=950 MB / 最多 6 活页)");
             break;
         case kCmdToggleOomGuard:
             config_.sys_oom_guard = !config_.sys_oom_guard;
@@ -1358,6 +1418,7 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
             config_.dark_theme = !config_.dark_theme;
             storage_.save_config(config_);
             apply_dwm_attributes();
+            redraw_edit_controls();
             break;
         case kCmdSearchDdg: config_.search_engine = "duckduckgo"; storage_.save_config(config_); break;
         case kCmdSearchGoogle: config_.search_engine = "google"; storage_.save_config(config_); break;
@@ -1426,6 +1487,7 @@ bool ShellWindow::handle_shortcut(UINT vkey, bool ctrl, bool shift, bool alt) {
 
     switch (vkey) {
         case 'K': toggle_quick_switcher(!quick_visible_); return true;
+        case 'J': open_downloads_ui(); return true;
         case 'N': launch_new_window(); return true;
         case 'T': create_tab(kNewTabUrl, true, false, active_workspace_id_); return true;
         case 'W': if (active_tab_id_ >= 0) close_tab(active_tab_id_); return true;
@@ -1942,10 +2004,26 @@ LRESULT ShellWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_SIZE:
             if (wp == SIZE_MINIMIZED) {
+                was_minimized_ = true;
                 if (toast_hwnd_) ShowWindow(toast_hwnd_, SW_HIDE);
                 if (find_popup_hwnd_) ShowWindow(find_popup_hwnd_, SW_HIDE);
                 if (quick_hwnd_) ShowWindow(quick_hwnd_, SW_HIDE);
+                // Memory-first minimize reclaim: lower active target, freeze idle bg tabs, trim all working sets
+                auto alive = alive_;
+                for (auto& t : tabs_) {
+                    if (t->id == active_tab_id_ || t->id == split_tab_id_) {
+                        t->set_low_memory_target(true);
+                    } else if (t->state == TabLifecycleState::Active && !t->has_active_download) {
+                        t->freeze([this, alive]() { if (alive->load()) invalidate(); });
+                    }
+                }
+                trim_all_working_sets();
             } else {
+                if (was_minimized_) {
+                    was_minimized_ = false;
+                    if (TabHost* cur = active_tab()) cur->set_low_memory_target(false);
+                    if (TabHost* sp = split_tab()) sp->set_low_memory_target(false);
+                }
                 relayout();
             }
             return 0;
