@@ -58,15 +58,14 @@ constexpr UINT kCmdSearchDdg = 2020;
 constexpr UINT kCmdSearchGoogle = 2021;
 constexpr UINT kCmdSearchBing = 2022;
 constexpr UINT kCmdSearchBaidu = 2023;
+constexpr UINT kCmdIncognitoWindow = 2026;
 constexpr UINT kCmdDownloadsDialog = 2027;
 constexpr UINT kCmdDownloadsFolder = 2028;
 constexpr UINT kCmdNewWindow = 2029;
-constexpr UINT kCmdIncognitoWindow = 2028;
 constexpr UINT kCmdDeepPurge = 2030;
 constexpr UINT kCmdStopEngine = 2031;
 constexpr UINT kCmdReloadUserScripts = 2032;
 constexpr UINT kCmdOpenUserScripts = 2033;
-constexpr UINT kCmdOpenDownloads = 2034;
 
 // Bookmarks & History menu command IDs
 constexpr UINT kCmdBookmarkBase = 3000;
