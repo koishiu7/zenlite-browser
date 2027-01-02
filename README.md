@@ -15,6 +15,12 @@
 - **`Ctrl+K` Quick Switcher 命令面板**：跨全部工作区模糊检索已打开标签（MRU 优先）、书签与历史记录，键盘上下键选择、`Enter` 跳转、`Shift+Enter` 分屏打开。
 - **高效地址栏交互**：单击地址栏自动全选、尾部一键清空 `(×)` 按钮、`Ctrl+Backspace` 清空整行；智能识别 `localhost` / `127.x` / `192.168.x` / `10.x` / `172.16–31.x` / `[::1]` 与 `host:port` 局域网服务。
 - **工作区 + Essentials + MRU 切页**：`Alt+1/2/3` 秒切工作区（工作 / 开发 / 专注），`Ctrl+Tab` 按最近使用（MRU）顺序在高频标签间瞬切，侧边栏支持单侧边栏纯 Zen 模式与隐藏紧凑模式（`Ctrl+B`）。
+- **轻量 UserScript 注入目录（兼容 Tampermonkey 头部）**：将任意 `*.js` 放入 `~/.config/zenlite/userscripts/`（Windows 为 `%APPDATA%\ZenLite\userscripts\`），自动解析 `@name` / `@match` / `@include` / `@exclude` / `@run-at` 按域名注入，支持在设置菜单一键重载与打开目录。
+- **无痕隐私窗口 (`Ctrl+Shift+N` / `--incognito`) + 站点权限弹窗 + 下载记录 (`Ctrl+J`)**：
+  - Linux 无痕模式使用原生 `webkit_network_session_new_ephemeral()` 零落盘会话，Windows 使用 WebView2 `IsInPrivateModeEnabled` + 退出自动清理临时配置。
+  - 访问麦克风、摄像头、桌面通知、地理位置、剪贴板时弹出明确授权确认。
+  - 按 `Ctrl+J` 查看本次下载列表、一键打开文件或打开 `Downloads` 目录。
+- **标准化数据导入导出**：支持 Chrome / Firefox / Edge 标准 **Netscape HTML 书签**一键导入导出，以及 Linux 端 Chrome / Edge / Firefox / Bitwarden **CSV 密码**一键加密导入与 `0600` 安全导出。
 
 ### 2. 极致省内存架构
 - **零引擎原生新标签页 + 按需延迟初始化**：启动仅渲染原生 GTK4 / Direct2D 界面，**不启动任何 WebKit / WebView2 渲染进程**，访问首个网页才按需拉起引擎；Windows 端支持 T3 引擎全停机归零。
@@ -87,7 +93,8 @@ ctest --test-dir build -C Release --output-on-failure
 | `Alt + 1 / 2 / 3` | 秒切工作区（工作 / 开发 / 专注） |
 | `Ctrl + Tab` / `Ctrl + Shift + Tab` | 按最近使用（MRU）切换标签 / 反向切换 |
 | `Ctrl + T` / `Ctrl + W` / `Ctrl + Shift + T` | 新建标签 / 关闭标签 / 恢复刚关闭标签 |
-| `Ctrl + N` | 新建独立窗口 |
+| `Ctrl + N` / `Ctrl + Shift + N` | 新建独立窗口 / **新建无痕隐私窗口** |
+| `Ctrl + J` | 打开下载记录与 `Downloads` 目录 |
 | `Ctrl + L` / `Alt + D` | 聚焦并全选地址栏 |
 | `Ctrl + Backspace`（地址栏内） | 一键清空整行网址 |
 | `Ctrl + B` / `Ctrl + Alt + C` | 切换 Zen 侧边栏（紧凑模式） |

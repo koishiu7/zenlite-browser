@@ -1,10 +1,13 @@
 #include "shell_window.hpp"
 #include "win_utils.hpp"
+#include "../core/import_export.hpp"
 #include "../core/utils.hpp"
 
 #include <commctrl.h>
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -12,6 +15,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -57,13 +61,24 @@ constexpr UINT kCmdSearchBaidu = 2023;
 constexpr UINT kCmdDownloadsDialog = 2027;
 constexpr UINT kCmdDownloadsFolder = 2028;
 constexpr UINT kCmdNewWindow = 2029;
+constexpr UINT kCmdIncognitoWindow = 2028;
 constexpr UINT kCmdDeepPurge = 2030;
 constexpr UINT kCmdStopEngine = 2031;
+constexpr UINT kCmdReloadUserScripts = 2032;
+constexpr UINT kCmdOpenUserScripts = 2033;
+constexpr UINT kCmdOpenDownloads = 2034;
 
 // Bookmarks & History menu command IDs
 constexpr UINT kCmdBookmarkBase = 3000;
 constexpr UINT kCmdHistoryBase = 3500;
+constexpr UINT kCmdImportBookmarks = 3997;
+constexpr UINT kCmdExportBookmarks = 3998;
 constexpr UINT kCmdClearHistory = 3999;
+
+// Downloads menu command IDs
+constexpr UINT kCmdDownloadBase = 4000;
+constexpr UINT kCmdDownloadOpenDir = 4998;
+constexpr UINT kCmdDownloadClear = 4999;
 
 struct MemSampleResult {
     WinMemorySnapshot mem;
@@ -85,10 +100,12 @@ constexpr DWORD kDwmsbtMainWindowMica = 2;
 ShellWindow::ShellWindow(HINSTANCE hinst,
                          const std::string& profile_root_override,
                          bool persist_session,
-                         bool cleanup_profile_on_exit)
+                         bool cleanup_profile_on_exit,
+                         bool incognito)
     : hinst_(hinst),
-      persist_session_(persist_session),
+      persist_session_(persist_session && !incognito),
       cleanup_profile_on_exit_(cleanup_profile_on_exit),
+      incognito_(incognito),
       temp_profile_dir_(profile_root_override),
       storage_(profile_root_override),
       adblock_(storage_.config_dir()),
@@ -96,7 +113,10 @@ ShellWindow::ShellWindow(HINSTANCE hinst,
     config_ = storage_.load_config();
     adblock_.set_enabled(config_.adblock_enabled);
     bookmarks_ = storage_.load_bookmarks();
-    history_ = storage_.load_history();
+    if (!incognito_) {
+        history_ = storage_.load_history();
+    }
+    userscripts_ = load_userscripts_from_dir((fs::path(storage_.config_dir()) / "userscripts").string());
     workspaces_ = {
         {0, "工作", "◈"},
         {1, "开发", "⌘"},
@@ -465,7 +485,8 @@ void ShellWindow::sync_edit_controls() {
     if (omnibox_edit_ && GetFocus() != omnibox_edit_) {
         SetWindowTextW(omnibox_edit_, utf8_to_wide(disp).c_str());
     }
-    std::string wtitle = (t->title.empty() ? "ZenLite" : (t->title + " — ZenLite"));
+    std::string prefix = incognito_ ? "[无痕] " : "";
+    std::string wtitle = prefix + (t->title.empty() ? "ZenLite" : (t->title + " — ZenLite"));
     SetWindowTextW(hwnd_, utf8_to_wide(wtitle).c_str());
 }
 
@@ -545,6 +566,17 @@ TabCallbacks ShellWindow::make_tab_callbacks() {
         create_tab(url, true, false, active_workspace_id_);
     };
     cbs.on_toast = [this](const std::string& msg) { show_toast(msg); };
+    cbs.on_download_event = [this](const std::string& filename, const std::string& dest_path, bool completed, bool failed) {
+        for (auto& d : downloads_) {
+            if (d.dest_path == dest_path) {
+                d.completed = completed;
+                d.failed = failed;
+                return;
+            }
+        }
+        downloads_.insert(downloads_.begin(), {filename, dest_path, completed, failed});
+        if (downloads_.size() > 50) downloads_.resize(50);
+    };
     cbs.on_accelerator = [this](UINT vkey, bool ctrl, bool shift, bool alt) {
         return handle_shortcut(vkey, ctrl, shift, alt);
     };
@@ -600,8 +632,8 @@ void ShellWindow::wake_tab(TabHost* tab, bool make_visible, bool for_split_right
             TabHost* t = find_tab(tid);
             if (!t || t->url == kNewTabUrl) return;
             bool vis = make_visible && (tid == active_tab_id_ || (for_split_right && tid == split_tab_id_));
-            t->attach_and_load(hwnd_, bounds, env, adblock_, config_.adblock_enabled,
-                               config_.eco_mode, config_.dark_theme, vis, make_tab_callbacks());
+            t->attach_and_load(hwnd_, bounds, env, adblock_, userscripts_, config_.adblock_enabled,
+                               config_.eco_mode, config_.dark_theme, incognito_, vis, make_tab_callbacks());
             invalidate();
         });
 }
@@ -835,16 +867,125 @@ void ShellWindow::switch_mru_tab(bool reverse) {
     activate_tab(ids[static_cast<size_t>(next)]);
 }
 
-void ShellWindow::launch_new_window() {
+void ShellWindow::launch_new_window(bool incognito) {
     wchar_t exe_path[MAX_PATH]{};
     if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) return;
-    std::wstring cmd = L"\"" + std::wstring(exe_path) + L"\" --new-instance";
+    std::wstring cmd = L"\"" + std::wstring(exe_path) +
+                       (incognito ? L"\" --incognito" : L"\" --new-instance");
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        show_toast("已打开独立新窗口");
+        show_toast(incognito ? "已打开无痕隐私窗口" : "已打开独立新窗口");
+    }
+}
+
+void ShellWindow::reload_userscripts(bool notify) {
+    fs::path dir = fs::path(storage_.config_dir()) / "userscripts";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    userscripts_ = load_userscripts_from_dir(dir.string());
+    if (notify) {
+        size_t n = userscripts_.size();
+        show_toast(n > 0 ? ("已重载 " + std::to_string(n) + " 个 UserScript（新开标签生效）")
+                         : "userscripts 目录为空（将 *.js 放入该目录）");
+    }
+}
+
+void ShellWindow::open_userscripts_folder() {
+    fs::path dir = fs::path(storage_.config_dir()) / "userscripts";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    ShellExecuteW(hwnd_, L"open", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void ShellWindow::show_downloads_menu(POINT screen_pt) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"最近下载");
+    if (downloads_.empty()) {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"  (本次会话暂无下载记录)");
+    } else {
+        size_t lim = std::min<size_t>(downloads_.size(), 15);
+        for (size_t i = 0; i < lim; ++i) {
+            std::string status = downloads_[i].failed ? " [失败]" : (downloads_[i].completed ? " [完成]" : " [下载中]");
+            std::wstring lbl = utf8_to_wide("  " + shorten_label(downloads_[i].filename, 36) + status);
+            UINT flags = MF_STRING | (downloads_[i].completed ? 0 : MF_GRAYED);
+            AppendMenuW(menu, flags, kCmdDownloadBase + static_cast<UINT>(i), lbl.c_str());
+        }
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdDownloadOpenDir, L"打开 Downloads 下载目录");
+    if (!downloads_.empty()) {
+        AppendMenuW(menu, MF_STRING, kCmdDownloadClear, L"清空下载列表");
+    }
+
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_pt.x, screen_pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd >= kCmdDownloadBase && cmd < kCmdDownloadBase + downloads_.size()) {
+        const auto& d = downloads_[cmd - kCmdDownloadBase];
+        if (!d.dest_path.empty()) {
+            ShellExecuteW(hwnd_, L"open", utf8_to_wide(d.dest_path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    } else if (cmd == kCmdDownloadOpenDir) {
+        open_downloads_folder();
+    } else if (cmd == kCmdDownloadClear) {
+        downloads_.clear();
+    }
+}
+
+void ShellWindow::import_bookmarks_html_dialog() {
+    wchar_t file_buf[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"HTML Bookmarks (*.html;*.htm)\0*.html;*.htm\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"导入书签 (Chrome / Firefox / Edge HTML)";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    std::ifstream in(fs::path(file_buf), std::ios::binary);
+    if (!in.is_open()) {
+        show_toast("无法读取书签文件");
+        return;
+    }
+    std::string html((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto imported = import_bookmarks_netscape_html(html);
+    int added = 0;
+    for (const auto& b : imported) {
+        if (!storage_.is_bookmarked(bookmarks_, b.url)) {
+            bookmarks_.push_back(b);
+            added++;
+        }
+    }
+    if (added > 0) storage_.save_bookmarks(bookmarks_);
+    show_toast("已导入 " + std::to_string(added) + " 条新书签（共解析 " + std::to_string(imported.size()) + " 条）");
+    invalidate();
+}
+
+void ShellWindow::export_bookmarks_html_dialog() {
+    wchar_t file_buf[MAX_PATH] = L"zenlite_bookmarks.html";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"HTML Bookmarks (*.html)\0*.html\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"html";
+    ofn.lpstrTitle = L"导出书签为标准 HTML";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::string html = export_bookmarks_netscape_html(bookmarks_);
+    std::ofstream out(fs::path(file_buf), std::ios::binary | std::ios::trunc);
+    if (out.is_open()) {
+        out.write(html.data(), static_cast<std::streamsize>(html.size()));
+        show_toast("已导出 " + std::to_string(bookmarks_.size()) + " 条书签");
+    } else {
+        show_toast("导出书签写入失败");
     }
 }
 
@@ -1333,6 +1474,9 @@ void ShellWindow::show_bookmarks_menu(POINT screen_pt) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdClearHistory, L"清空浏览历史");
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdImportBookmarks, L"导入书签 (Chrome / Firefox HTML)...");
+    AppendMenuW(menu, MF_STRING, kCmdExportBookmarks, L"导出书签 (HTML)...");
 
     UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_pt.x, screen_pt.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
@@ -1341,6 +1485,10 @@ void ShellWindow::show_bookmarks_menu(POINT screen_pt) {
         navigate_active(bookmarks_[cmd - kCmdBookmarkBase].url);
     } else if (cmd >= kCmdHistoryBase && cmd < kCmdHistoryBase + history_.size()) {
         navigate_active(history_[cmd - kCmdHistoryBase].url);
+    } else if (cmd == kCmdImportBookmarks) {
+        import_bookmarks_html_dialog();
+    } else if (cmd == kCmdExportBookmarks) {
+        export_bookmarks_html_dialog();
     } else if (cmd == kCmdClearHistory) {
         storage_.clear_history(history_);
         show_toast("已清空浏览历史");
@@ -1352,8 +1500,13 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
     auto check_flag = [](bool b) -> UINT { return MF_STRING | (b ? MF_CHECKED : MF_UNCHECKED); };
 
     AppendMenuW(menu, MF_STRING, kCmdNewWindow, L"新建独立窗口 (Ctrl+N)");
+    AppendMenuW(menu, MF_STRING, kCmdIncognitoWindow, L"新建无痕隐私窗口 (Ctrl+Shift+N)");
     AppendMenuW(menu, MF_STRING, kCmdDownloadsDialog, L"下载列表 (Ctrl+J)");
     AppendMenuW(menu, MF_STRING, kCmdDownloadsFolder, L"打开下载文件夹 (Downloads)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    std::wstring us_lbl = L"重载 UserScripts (" + std::to_wstring(userscripts_.size()) + L" 个)";
+    AppendMenuW(menu, MF_STRING, kCmdReloadUserScripts, us_lbl.c_str());
+    AppendMenuW(menu, MF_STRING, kCmdOpenUserScripts, L"打开 UserScripts 脚本目录");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, check_flag(config_.memory_profile == MemoryProfile::Extreme),
                 kCmdProfExtreme, L"极致省内存 (<=320 MB / 2页)");
@@ -1379,9 +1532,12 @@ void ShellWindow::show_settings_menu(POINT screen_pt) {
     DestroyMenu(menu);
 
     switch (cmd) {
-        case kCmdNewWindow: launch_new_window(); break;
+        case kCmdNewWindow: launch_new_window(false); break;
+        case kCmdIncognitoWindow: launch_new_window(true); break;
         case kCmdDownloadsDialog: open_downloads_ui(); break;
         case kCmdDownloadsFolder: open_downloads_folder(); break;
+        case kCmdReloadUserScripts: reload_userscripts(true); break;
+        case kCmdOpenUserScripts: open_userscripts_folder(); break;
         case kCmdProfExtreme:
             config_.memory_profile = MemoryProfile::Extreme;
             storage_.save_config(config_);
@@ -1479,6 +1635,7 @@ bool ShellWindow::handle_shortcut(UINT vkey, bool ctrl, bool shift, bool alt) {
     }
 
     if (shift) {
+        if (vkey == 'N') { launch_new_window(true); return true; }
         if (vkey == 'T') { reopen_closed_tab(); return true; }
         if (vkey == 'S') { deep_purge_memory(); return true; }
         if (vkey == 'I') { if (TabHost* t = active_tab()) t->open_devtools(); return true; }
@@ -1488,7 +1645,7 @@ bool ShellWindow::handle_shortcut(UINT vkey, bool ctrl, bool shift, bool alt) {
     switch (vkey) {
         case 'K': toggle_quick_switcher(!quick_visible_); return true;
         case 'J': open_downloads_ui(); return true;
-        case 'N': launch_new_window(); return true;
+        case 'N': launch_new_window(false); return true;
         case 'T': create_tab(kNewTabUrl, true, false, active_workspace_id_); return true;
         case 'W': if (active_tab_id_ >= 0) close_tab(active_tab_id_); return true;
         case 'L':
@@ -1688,7 +1845,7 @@ RenderModel ShellWindow::build_render_model() const {
             m.can_forward = t->can_go_forward();
             m.is_loading = t->is_loading;
             m.bookmarked = storage_.is_bookmarked(bookmarks_, t->url);
-            m.active_title = t->title;
+            m.active_title = (incognito_ ? "[无痕] " : "") + t->title;
         }
         if (t->id == split_tab_id_) {
             m.split_title = t->title;
@@ -2278,7 +2435,7 @@ LRESULT CALLBACK ShellWindow::edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp,
             else if (TabHost* t = self->active_tab(); t && t->has_controller()) t->focus();
             return 0;
         }
-        if (ctrl && (wp == 'K' || wp == 'N' || wp == 'T' || wp == 'W' || wp == 'B' ||
+        if (ctrl && (wp == 'K' || wp == 'J' || wp == 'N' || wp == 'T' || wp == 'W' || wp == 'B' ||
                      wp == 'L' || wp == 'F' || wp == 'R' || wp == 'D' ||
                      (shift && wp == 'S') || (alt && wp == 'S') || wp == VK_TAB)) {
             if (self->handle_shortcut(static_cast<UINT>(wp), ctrl, shift, alt)) return 0;

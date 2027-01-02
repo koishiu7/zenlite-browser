@@ -4,6 +4,7 @@
 #include "memory_policy.hpp"
 #include "password_vault.hpp"
 #include "storage.hpp"
+#include "userscript.hpp"
 
 #include <ctime>
 #include <gtk/gtk.h>
@@ -64,9 +65,19 @@ struct QuickSwitchEntry {
     std::string badge;
 };
 
+struct DownloadRecord {
+    int id = 0;
+    std::string filename;
+    std::string dest_path;
+    std::string url;
+    bool finished = false;
+    bool failed = false;
+    std::time_t started_at = 0;
+};
+
 class BrowserWindow {
 public:
-    BrowserWindow(GtkApplication* app, const std::string& initial_url = "");
+    BrowserWindow(GtkApplication* app, const std::string& initial_url = "", bool incognito = false);
     ~BrowserWindow();
 
     void present();
@@ -120,6 +131,7 @@ private:
     GtkWidget* btn_bookmark_top_ = nullptr;
     GtkWidget* btn_ram_pill_top_ = nullptr;
     GtkWidget* btn_split_top_ = nullptr;
+    GtkWidget* btn_downloads_top_ = nullptr;
     GtkWidget* btn_passwords_top_ = nullptr;
     GtkWidget* btn_shield_top_ = nullptr;
     GtkWidget* btn_eco_top_ = nullptr;
@@ -167,12 +179,19 @@ private:
     GtkWidget* pwd_prompt_save_btn_ = nullptr;
     PendingPasswordPrompt pending_pwd_;
 
+    // Floating Site Permission Request Card (Mic / Camera / Notification / Geo / Clipboard)
+    GtkWidget* perm_card_ = nullptr;
+    GtkWidget* perm_title_ = nullptr;
+    GtkWidget* perm_desc_ = nullptr;
+    WebKitPermissionRequest* pending_perm_request_ = nullptr;
+
     // Autocomplete popover
     GtkWidget* suggest_popover_ = nullptr;
     GtkWidget* suggest_box_ = nullptr;
     bool updating_url_entry_ = false;
 
     // State & Persistence
+    bool incognito_ = false;
     Storage storage_;
     PasswordVault vault_;
     BrowserConfig config_;
@@ -182,9 +201,12 @@ private:
     std::vector<std::unique_ptr<Tab>> tabs_;
     std::vector<ClosedTab> closed_tabs_;
     std::vector<int> mru_tab_ids_;
+    std::vector<UserScriptMeta> userscripts_;
+    std::vector<DownloadRecord> downloads_;
 
     int next_tab_id_ = 1;
     int next_process_group_id_ = 1;
+    int next_download_id_ = 1;
     int active_tab_id_ = -1;
     int split_tab_id_ = -1;
     int active_workspace_id_ = 0;
@@ -207,11 +229,25 @@ private:
     void build_ui();
     void build_native_newtab_view();
     void build_password_prompt_card();
+    void build_permission_prompt_card();
     void build_quick_switcher_card();
     void setup_url_entry_ux(GtkWidget* entry);
     void setup_shortcuts();
     void restore_or_seed_tabs(const std::string& initial_url);
     void save_session_now();
+
+    // UserScripts, Permissions, Downloads & Import/Export
+    void install_all_user_scripts();
+    int reload_userscripts(bool notify = true);
+    void open_userscripts_folder();
+    void open_downloads_folder();
+    void show_downloads_popover(GtkWidget* anchor);
+    gboolean handle_permission_request(WebKitWebView* view, WebKitPermissionRequest* req);
+    void resolve_pending_permission(bool allow);
+    void prompt_import_bookmarks();
+    void prompt_export_bookmarks();
+    void prompt_import_passwords();
+    void prompt_export_passwords();
 
     // Tab management, Split View & hibernation
     Tab* find_tab(int tab_id);
@@ -222,7 +258,7 @@ private:
     void detach_split_webview();
     void toggle_split_view(int target_tab_id = -1);
     void close_split_view();
-    void launch_new_window();
+    void launch_new_window(bool incognito = false);
     int count_awake_in_process_group(int group_id, int exclude_tab_id = -1) const;
     void terminate_webview_safely(Tab* tab);
     int create_tab(const std::string& url, bool switch_to = true, bool pinned = false,

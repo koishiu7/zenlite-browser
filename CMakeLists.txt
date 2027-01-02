@@ -60,6 +60,7 @@ if(WIN32)
             dwmapi
             psapi
             comctl32
+            comdlg32
             shlwapi
             shell32
             ole32

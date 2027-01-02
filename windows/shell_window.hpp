@@ -7,6 +7,7 @@
 
 #include "../core/memory_policy.hpp"
 #include "../core/storage.hpp"
+#include "../core/userscript.hpp"
 #include "adblock_win.hpp"
 #include "d2d_renderer.hpp"
 #include "engine_manager.hpp"
@@ -46,12 +47,20 @@ struct QuickSwitchItem {
     std::string badge;
 };
 
+struct WinDownloadRecord {
+    std::string filename;
+    std::string dest_path;
+    bool completed = false;
+    bool failed = false;
+};
+
 class ShellWindow {
 public:
     ShellWindow(HINSTANCE hinst,
                 const std::string& profile_root_override = "",
                 bool persist_session = true,
-                bool cleanup_profile_on_exit = false);
+                bool cleanup_profile_on_exit = false,
+                bool incognito = false);
     ~ShellWindow();
 
     bool create(const std::string& initial_url = "");
@@ -85,6 +94,7 @@ private:
     bool fullscreen_ = false;
     bool persist_session_ = true;
     bool cleanup_profile_on_exit_ = false;
+    bool incognito_ = false;
     std::string temp_profile_dir_;
     WINDOWPLACEMENT prev_placement_{sizeof(WINDOWPLACEMENT)};
 
@@ -101,6 +111,8 @@ private:
     std::vector<std::unique_ptr<TabHost>> tabs_;
     std::vector<WinClosedTab> closed_tabs_;
     std::vector<int> mru_tab_ids_;
+    std::vector<UserScriptMeta> userscripts_;
+    std::vector<WinDownloadRecord> downloads_;
 
     int next_tab_id_ = 1;
     int active_tab_id_ = -1;
@@ -151,7 +163,12 @@ private:
     void reopen_closed_tab();
     void switch_workspace(int workspace_id);
     void switch_mru_tab(bool reverse = false);
-    void launch_new_window();
+    void launch_new_window(bool incognito = false);
+    void reload_userscripts(bool notify = true);
+    void open_userscripts_folder();
+    void show_downloads_menu(POINT screen_pt);
+    void import_bookmarks_html_dialog();
+    void export_bookmarks_html_dialog();
     void navigate_active(const std::string& raw_input);
     void toggle_bookmark_current();
     void deep_purge_memory();

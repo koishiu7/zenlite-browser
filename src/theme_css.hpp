@@ -701,6 +701,38 @@ button.zen-quick-row.selected {
     border-radius: 999px;
     padding: 2px 8px;
 }
+
+/* Incognito badge, Permission Prompt & Downloads Popover (v0.6) */
+.zen-incognito-badge {
+    background-color: rgba(168, 85, 247, 0.22);
+    border: 1px solid rgba(168, 85, 247, 0.55);
+    color: #c084fc;
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.zen-perm-card {
+    background-color: )CSS" + popover_bg + R"CSS(;
+    border: 1px solid )CSS" + accent_border + R"CSS(;
+    border-radius: 14px;
+    padding: 12px 14px;
+    margin: 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44);
+}
+
+.zen-dl-row {
+    background-color: )CSS" + surface + R"CSS(;
+    border: 1px solid )CSS" + border_subtle + R"CSS(;
+    border-radius: 10px;
+    padding: 7px 9px;
+}
+
+.zen-dl-status {
+    font-size: 10.5px;
+    color: )CSS" + text_secondary + R"CSS(;
+}
 )CSS";
 
     return css;

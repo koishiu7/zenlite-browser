@@ -9,12 +9,14 @@
 #include <WebView2.h>
 
 #include "../core/tab_model.hpp"
+#include "../core/userscript.hpp"
 #include "adblock_win.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace zenlite::win {
 
@@ -23,6 +25,7 @@ struct TabCallbacks {
     std::function<void(int tab_id, const std::string& url, const std::string& title)> on_navigation_finished;
     std::function<void(const std::string& url)> on_new_tab_requested;
     std::function<void(const std::string& msg)> on_toast;
+    std::function<void(const std::string& filename, const std::string& dest_path, bool completed, bool failed)> on_download_event;
     std::function<bool(UINT vkey, bool ctrl, bool shift, bool alt)> on_accelerator;
     std::function<void(bool fullscreen)> on_fullscreen_changed;
 };
@@ -59,9 +62,11 @@ public:
                          RECT bounds,
                          ICoreWebView2Environment* env,
                          const AdBlockWin& adblock,
+                         const std::vector<UserScriptMeta>& userscripts,
                          bool adblock_enabled,
                          bool eco_mode,
                          bool dark_mode,
+                         bool incognito,
                          bool visible,
                          const TabCallbacks& callbacks);
 

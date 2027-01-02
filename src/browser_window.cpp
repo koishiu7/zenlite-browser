@@ -1,5 +1,6 @@
 #include "browser_window.hpp"
 #include "adblock_rules.hpp"
+#include "import_export.hpp"
 #include "password_script.hpp"
 #include "theme_css.hpp"
 #include "utils.hpp"
@@ -10,11 +11,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <openssl/crypto.h>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -33,13 +36,17 @@ struct AsyncCallbackGuard {
 
 } // namespace
 
-BrowserWindow::BrowserWindow(GtkApplication* app, const std::string& initial_url)
+BrowserWindow::BrowserWindow(GtkApplication* app, const std::string& initial_url, bool incognito)
     : cancellable_(g_cancellable_new()),
       app_(app),
+      incognito_(incognito),
       vault_(storage_.data_dir()) {
     config_ = storage_.load_config();
     bookmarks_ = storage_.load_bookmarks();
-    history_ = storage_.load_history();
+    if (!incognito_) {
+        history_ = storage_.load_history();
+    }
+    userscripts_ = load_userscripts_from_dir(storage_.config_dir() + "/userscripts");
 
     workspaces_ = {
         {0, "工作", "◈"},
@@ -89,6 +96,7 @@ BrowserWindow::~BrowserWindow() {
         OPENSSL_cleanse(pending_pwd_.password.data(), pending_pwd_.password.size());
         pending_pwd_.password.clear();
     }
+    resolve_pending_permission(false);
 
     for (auto& t : tabs_) {
         if (t->favicon) g_object_unref(t->favicon);
@@ -150,21 +158,26 @@ void BrowserWindow::ensure_webkit_initialized() {
 
     webkit_web_context_set_cache_model(web_context_, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
 
-    // 3. Persistent NetworkSession + SQLite Cookies + Native HTTP Credential Storage
-    std::string web_data = storage_.data_dir() + "/webdata";
-    std::string web_cache = storage_.cache_dir() + "/webcache";
-    std::error_code ec;
-    fs::create_directories(web_data, ec);
-    fs::create_directories(web_cache, ec);
+    // 3. Persistent NetworkSession (or Ephemeral zero-disk session in Incognito!)
+    if (incognito_) {
+        network_session_ = webkit_network_session_new_ephemeral();
+        webkit_network_session_set_itp_enabled(network_session_, TRUE);
+    } else {
+        std::string web_data = storage_.data_dir() + "/webdata";
+        std::string web_cache = storage_.cache_dir() + "/webcache";
+        std::error_code ec;
+        fs::create_directories(web_data, ec);
+        fs::create_directories(web_cache, ec);
 
-    network_session_ = webkit_network_session_new(web_data.c_str(), web_cache.c_str());
-    webkit_network_session_set_itp_enabled(network_session_, TRUE);
-    webkit_network_session_set_persistent_credential_storage_enabled(network_session_, TRUE);
+        network_session_ = webkit_network_session_new(web_data.c_str(), web_cache.c_str());
+        webkit_network_session_set_itp_enabled(network_session_, TRUE);
+        webkit_network_session_set_persistent_credential_storage_enabled(network_session_, TRUE);
 
-    WebKitCookieManager* cm = webkit_network_session_get_cookie_manager(network_session_);
-    std::string cookie_path = storage_.data_dir() + "/cookies.sqlite";
-    webkit_cookie_manager_set_persistent_storage(cm, cookie_path.c_str(),
-                                                 WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+        WebKitCookieManager* cm = webkit_network_session_get_cookie_manager(network_session_);
+        std::string cookie_path = storage_.data_dir() + "/cookies.sqlite";
+        webkit_cookie_manager_set_persistent_storage(cm, cookie_path.c_str(),
+                                                     WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    }
 
     g_signal_connect(network_session_, "download-started",
                      G_CALLBACK(&BrowserWindow::on_download_started), this);
@@ -173,23 +186,34 @@ void BrowserWindow::ensure_webkit_initialized() {
     settings_ = webkit_settings_new();
     apply_webkit_settings();
 
-    // 5. Shared UserContentManager + Isolated Password Bridge + Memory-Saver Script + AdBlock
+    // 5. Shared UserContentManager + Isolated Password Bridge + Eco Script + UserScripts + AdBlock
     content_manager_ = webkit_user_content_manager_new();
 
-    // Connect isolated-world password bridge BEFORE registering handler
-    g_signal_connect(content_manager_, "script-message-received::zenlitePwd",
-                     G_CALLBACK(&BrowserWindow::on_pwd_script_message), this);
-    webkit_user_content_manager_register_script_message_handler(content_manager_, "zenlitePwd", kPwdWorld);
+    if (!incognito_) {
+        g_signal_connect(content_manager_, "script-message-received::zenlitePwd",
+                         G_CALLBACK(&BrowserWindow::on_pwd_script_message), this);
+        webkit_user_content_manager_register_script_message_handler(content_manager_, "zenlitePwd", kPwdWorld);
+    }
 
-    WebKitUserScript* pwd_script = webkit_user_script_new_for_world(
-        kPasswordManagerScript,
-        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
-        kPwdWorld,
-        nullptr,
-        nullptr);
-    webkit_user_content_manager_add_script(content_manager_, pwd_script);
-    webkit_user_script_unref(pwd_script);
+    install_all_user_scripts();
+    init_content_filters();
+}
+
+void BrowserWindow::install_all_user_scripts() {
+    if (!content_manager_) return;
+    webkit_user_content_manager_remove_all_scripts(content_manager_);
+
+    if (!incognito_) {
+        WebKitUserScript* pwd_script = webkit_user_script_new_for_world(
+            kPasswordManagerScript,
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            kPwdWorld,
+            nullptr,
+            nullptr);
+        webkit_user_content_manager_add_script(content_manager_, pwd_script);
+        webkit_user_script_unref(pwd_script);
+    }
 
     WebKitUserScript* eco_script = webkit_user_script_new_for_world(
         kMemorySaverScript,
@@ -201,7 +225,54 @@ void BrowserWindow::ensure_webkit_initialized() {
     webkit_user_content_manager_add_script(content_manager_, eco_script);
     webkit_user_script_unref(eco_script);
 
-    init_content_filters();
+    // Lightweight UserScripts from ~/.config/zenlite/userscripts/*.js
+    for (const auto& us : userscripts_) {
+        std::string wrapped = wrap_userscript_for_webview(us, /*emit_ready_guard=*/false);
+        WebKitUserScript* script = webkit_user_script_new(
+            wrapped.c_str(),
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            us.run_at_start ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
+                            : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+            nullptr,
+            nullptr);
+        webkit_user_content_manager_add_script(content_manager_, script);
+        webkit_user_script_unref(script);
+    }
+}
+
+int BrowserWindow::reload_userscripts(bool notify) {
+    std::string dir = storage_.config_dir() + "/userscripts";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    userscripts_ = load_userscripts_from_dir(dir);
+    if (content_manager_) {
+        install_all_user_scripts();
+    }
+    int n = static_cast<int>(userscripts_.size());
+    if (notify) {
+        show_toast(n > 0 ? ("🧩 已重载 " + std::to_string(n) + " 个 UserScript（刷新页面生效）")
+                         : "🧩 userscripts 目录为空（将 *.js 放入 ~/.config/zenlite/userscripts）");
+    }
+    return n;
+}
+
+void BrowserWindow::open_userscripts_folder() {
+    std::string dir = storage_.config_dir() + "/userscripts";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    char* argv[] = {const_cast<char*>("xdg-open"), const_cast<char*>(dir.c_str()), nullptr};
+    g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr);
+    show_toast("📂 已打开 UserScripts 目录: " + dir);
+}
+
+void BrowserWindow::open_downloads_folder() {
+    const char* home = std::getenv("HOME");
+    fs::path dl_dir = (home ? fs::path(home) : fs::path("/tmp")) / "Downloads";
+    std::error_code ec;
+    fs::create_directories(dl_dir, ec);
+    std::string s = dl_dir.string();
+    char* argv[] = {const_cast<char*>("xdg-open"), const_cast<char*>(s.c_str()), nullptr};
+    g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr);
 }
 
 void BrowserWindow::init_content_filters() {
@@ -401,7 +472,10 @@ void BrowserWindow::build_native_newtab_view() {
     gtk_widget_add_css_class(ntp_clock_label_, "zen-ntp-clock");
     gtk_box_append(GTK_BOX(center), ntp_clock_label_);
 
-    GtkWidget* sub = gtk_label_new("ZenLite · 零 WebKit 新标签页 · Ctrl+K 极速切换 · Ctrl+Alt+S 分屏双开");
+    GtkWidget* sub = gtk_label_new(
+        incognito_
+            ? "🕵 无痕模式 · 零磁盘 Cookie/历史/会话 · 关闭即销毁"
+            : "ZenLite · 零 WebKit 新标签页 · Ctrl+K 极速切换 · Ctrl+Alt+S 分屏双开");
     gtk_widget_add_css_class(sub, "zen-ntp-sub");
     gtk_box_append(GTK_BOX(center), sub);
 
@@ -564,6 +638,99 @@ void BrowserWindow::build_password_prompt_card() {
     gtk_box_append(GTK_BOX(pwd_prompt_card_), actions);
 
     gtk_overlay_add_overlay(GTK_OVERLAY(viewport_overlay_), pwd_prompt_card_);
+}
+
+void BrowserWindow::build_permission_prompt_card() {
+    perm_card_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(perm_card_, "zen-perm-card");
+    gtk_widget_set_halign(perm_card_, GTK_ALIGN_START);
+    gtk_widget_set_valign(perm_card_, GTK_ALIGN_START);
+    gtk_widget_set_size_request(perm_card_, 320, -1);
+    gtk_widget_set_visible(perm_card_, FALSE);
+
+    perm_title_ = gtk_label_new("🔐 站点权限请求");
+    gtk_widget_add_css_class(perm_title_, "zen-pop-title");
+    gtk_widget_set_halign(perm_title_, GTK_ALIGN_START);
+
+    perm_desc_ = gtk_label_new("");
+    gtk_widget_add_css_class(perm_desc_, "zen-pop-desc");
+    gtk_label_set_wrap(GTK_LABEL(perm_desc_), TRUE);
+    gtk_widget_set_halign(perm_desc_, GTK_ALIGN_START);
+
+    GtkWidget* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* btn_allow = gtk_button_new_with_label("允许");
+    gtk_widget_add_css_class(btn_allow, "zen-btn-primary");
+    gtk_widget_set_hexpand(btn_allow, TRUE);
+
+    GtkWidget* btn_deny = gtk_button_new_with_label("拒绝");
+    gtk_widget_add_css_class(btn_deny, "zen-chip");
+    gtk_widget_set_hexpand(btn_deny, TRUE);
+
+    g_signal_connect_swapped(btn_allow, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
+        self->resolve_pending_permission(true);
+    }), this);
+    g_signal_connect_swapped(btn_deny, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
+        self->resolve_pending_permission(false);
+    }), this);
+
+    gtk_box_append(GTK_BOX(actions), btn_allow);
+    gtk_box_append(GTK_BOX(actions), btn_deny);
+    gtk_box_append(GTK_BOX(perm_card_), perm_title_);
+    gtk_box_append(GTK_BOX(perm_card_), perm_desc_);
+    gtk_box_append(GTK_BOX(perm_card_), actions);
+
+    gtk_overlay_add_overlay(GTK_OVERLAY(viewport_overlay_), perm_card_);
+}
+
+gboolean BrowserWindow::handle_permission_request(WebKitWebView* view, WebKitPermissionRequest* req) {
+    if (!req) return FALSE;
+
+    // Deny any previous unanswered request cleanly before displaying the new one
+    resolve_pending_permission(false);
+
+    std::string perm_name = "敏感设备权限";
+    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(req)) {
+        auto* um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(req);
+        bool aud = webkit_user_media_permission_is_for_audio_device(um);
+        bool vid = webkit_user_media_permission_is_for_video_device(um);
+        bool disp = webkit_user_media_permission_is_for_display_device(um);
+        if (disp) perm_name = "🖥 共享屏幕画面";
+        else if (aud && vid) perm_name = "🎤 麦克风 与 📷 摄像头";
+        else if (aud) perm_name = "🎤 麦克风";
+        else if (vid) perm_name = "📷 摄像头";
+    } else if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(req)) {
+        perm_name = "🔔 发送桌面通知";
+    } else if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(req)) {
+        perm_name = "📍 获取地理位置";
+    } else if (WEBKIT_IS_CLIPBOARD_PERMISSION_REQUEST(req)) {
+        perm_name = "📋 读取剪贴板内容";
+    } else if (WEBKIT_IS_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(req)) {
+        perm_name = "🎬 播放受保护媒体 (DRM)";
+    }
+
+    const char* uri = view ? webkit_web_view_get_uri(view) : nullptr;
+    std::string origin = PasswordVault::normalize_origin(uri ? uri : "");
+    if (origin.empty()) origin = uri ? uri : "当前页面";
+
+    pending_perm_request_ = WEBKIT_PERMISSION_REQUEST(g_object_ref(req));
+    gtk_label_set_text(GTK_LABEL(perm_title_), ("🔐 请求权限：" + perm_name).c_str());
+    gtk_label_set_text(GTK_LABEL(perm_desc_), (origin + "\n希望使用上述权限，是否允许？").c_str());
+    gtk_widget_set_visible(perm_card_, TRUE);
+    return TRUE;
+}
+
+void BrowserWindow::resolve_pending_permission(bool allow) {
+    if (perm_card_) gtk_widget_set_visible(perm_card_, FALSE);
+    if (!pending_perm_request_) return;
+    WebKitPermissionRequest* req = pending_perm_request_;
+    pending_perm_request_ = nullptr;
+    if (allow) {
+        webkit_permission_request_allow(req);
+        show_toast("✓ 已允许站点权限请求");
+    } else {
+        webkit_permission_request_deny(req);
+    }
+    g_object_unref(req);
 }
 
 void BrowserWindow::setup_url_entry_ux(GtkWidget* entry) {
@@ -799,6 +966,11 @@ void BrowserWindow::build_ui() {
         self->toggle_split_view();
     }), this);
 
+    btn_downloads_top_ = make_icon_btn("folder-download-symbolic", "下载记录与目录 (Ctrl+J)");
+    g_signal_connect(btn_downloads_top_, "clicked", G_CALLBACK(+[](GtkButton* btn, gpointer ud) {
+        static_cast<BrowserWindow*>(ud)->show_downloads_popover(GTK_WIDGET(btn));
+    }), this);
+
     btn_passwords_top_ = make_icon_btn("dialog-password-symbolic", "🔑 密码管理器与自动填充 (AES-256-GCM 加密)");
     g_signal_connect(btn_passwords_top_, "clicked", G_CALLBACK(+[](GtkButton* btn, gpointer ud) {
         static_cast<BrowserWindow*>(ud)->show_password_manager_popover(GTK_WIDGET(btn));
@@ -833,12 +1005,18 @@ void BrowserWindow::build_ui() {
     }), this);
 
     gtk_box_append(GTK_BOX(top_bar_), btn_sidebar_top_);
+    if (incognito_) {
+        GtkWidget* inc_lbl = gtk_label_new("🕵 无痕");
+        gtk_widget_add_css_class(inc_lbl, "zen-incognito-badge");
+        gtk_box_append(GTK_BOX(top_bar_), inc_lbl);
+    }
     gtk_box_append(GTK_BOX(top_bar_), btn_back_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_fwd_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_reload_top_);
     gtk_box_append(GTK_BOX(top_bar_), omni_wrap);
     gtk_box_append(GTK_BOX(top_bar_), btn_ram_pill_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_split_top_);
+    gtk_box_append(GTK_BOX(top_bar_), btn_downloads_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_passwords_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_shield_top_);
     gtk_box_append(GTK_BOX(top_bar_), btn_eco_top_);
@@ -1115,6 +1293,9 @@ void BrowserWindow::build_ui() {
     // Floating Save/Update Password Card
     build_password_prompt_card();
 
+    // Floating Site Permission Prompt Card
+    build_permission_prompt_card();
+
     // Floating Quick Switcher Command Palette (Ctrl+K)
     build_quick_switcher_card();
 
@@ -1138,6 +1319,14 @@ void BrowserWindow::build_ui() {
 }
 
 void BrowserWindow::restore_or_seed_tabs(const std::string& initial_url) {
+    if (incognito_) {
+        std::string start_url = initial_url.empty()
+                                    ? kNewTabUrl
+                                    : zenlite::resolve_input_to_url(initial_url, config_.search_engine);
+        create_tab(start_url, true, false, 0);
+        return;
+    }
+
     if (config_.restore_session) {
         auto saved = storage_.load_session();
         if (!saved.empty()) {
@@ -1173,7 +1362,7 @@ void BrowserWindow::restore_or_seed_tabs(const std::string& initial_url) {
 }
 
 void BrowserWindow::save_session_now() {
-    if (!config_.restore_session) return;
+    if (incognito_ || !config_.restore_session) return;
     std::vector<SessionTab> out;
     out.reserve(tabs_.size());
     for (const auto& t : tabs_) {
@@ -1205,6 +1394,10 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
     if (keyval == GDK_KEY_Escape) {
         if (self->quick_card_ && gtk_widget_get_visible(self->quick_card_)) {
             self->toggle_quick_switcher(false);
+            return TRUE;
+        }
+        if (self->perm_card_ && gtk_widget_get_visible(self->perm_card_)) {
+            self->resolve_pending_permission(false);
             return TRUE;
         }
         if (gtk_widget_get_visible(self->pwd_prompt_card_)) {
@@ -1270,6 +1463,7 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
     }
 
     if (shift) {
+        if (keyval == GDK_KEY_N || keyval == GDK_KEY_n) { self->launch_new_window(true); return TRUE; }
         if (keyval == GDK_KEY_T || keyval == GDK_KEY_t) { self->reopen_closed_tab(); return TRUE; }
         if (keyval == GDK_KEY_S || keyval == GDK_KEY_s) { self->deep_purge_memory(); return TRUE; }
         if (keyval == GDK_KEY_I || keyval == GDK_KEY_i) { self->toggle_devtools(); return TRUE; }
@@ -1280,8 +1474,13 @@ gboolean BrowserWindow::on_key_pressed(GtkEventControllerKey*, guint keyval, gui
         case GDK_KEY_k: case GDK_KEY_K:
             self->toggle_quick_switcher(!gtk_widget_get_visible(self->quick_card_));
             return TRUE;
+        case GDK_KEY_j: case GDK_KEY_J: {
+            GtkWidget* anchor = gtk_widget_get_visible(self->top_bar_) ? self->btn_downloads_top_ : self->btn_settings_zen_;
+            self->show_downloads_popover(anchor);
+            return TRUE;
+        }
         case GDK_KEY_n: case GDK_KEY_N:
-            self->launch_new_window();
+            self->launch_new_window(false);
             return TRUE;
         case GDK_KEY_t: case GDK_KEY_T:
             self->create_tab(kNewTabUrl, true, false, self->active_workspace_id_);
@@ -1457,17 +1656,25 @@ void BrowserWindow::close_split_view() {
     sync_toolbar_to_active_tab();
 }
 
-void BrowserWindow::launch_new_window() {
+void BrowserWindow::launch_new_window(bool incognito) {
     char exe_buf[4096]{};
     ssize_t len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
     std::string exe = (len > 0) ? std::string(exe_buf, static_cast<size_t>(len)) : "zenlite";
-    char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>("--new-instance"), nullptr};
     GError* err = nullptr;
-    if (g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err)) {
-        show_toast("已打开独立新窗口");
+    gboolean ok = FALSE;
+    if (incognito) {
+        char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>("--incognito"),
+                        const_cast<char*>("--new-instance"), nullptr};
+        ok = g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err);
+    } else {
+        char* argv[] = {const_cast<char*>(exe.c_str()), const_cast<char*>("--new-instance"), nullptr};
+        ok = g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err);
+    }
+    if (ok) {
+        show_toast(incognito ? "🕵 已打开无痕隐私窗口" : "已打开独立新窗口");
     } else {
         if (err) g_error_free(err);
-        show_toast("打开独立新窗口失败");
+        show_toast(incognito ? "打开无痕窗口失败" : "打开独立新窗口失败");
     }
 }
 
@@ -1663,8 +1870,10 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
             const char* title = webkit_web_view_get_title(view);
             if (uri && uri[0] != '\0' && std::string(uri) != kNewTabUrl && std::string(uri) != "about:blank") {
                 t->url = uri;
-                self->storage_.append_history(self->history_, title ? title : uri, uri);
-                self->save_session_now();
+                if (!self->incognito_) {
+                    self->storage_.append_history(self->history_, title ? title : uri, uri);
+                    self->save_session_now();
+                }
             }
             if (tid == self->active_tab_id_) {
                 gtk_widget_set_visible(self->load_progress_bar_, FALSE);
@@ -1696,6 +1905,12 @@ void BrowserWindow::wake_tab(Tab* tab, WebKitWebView* related_view) {
         self->apply_layout_mode();
         return FALSE;
     }), this);
+
+    // Site permission prompt (Microphone / Camera / Notifications / Geolocation / Clipboard)
+    g_signal_connect(wv, "permission-request",
+        G_CALLBACK(+[](WebKitWebView* view, WebKitPermissionRequest* req, gpointer ud) -> gboolean {
+            return static_cast<BrowserWindow*>(ud)->handle_permission_request(view, req);
+        }), this);
 
     // Auto-recover from WebProcess crashes or OOM termination (prevents stuck blank viewport)
     g_signal_connect(wv, "web-process-terminated",
@@ -2399,6 +2614,7 @@ void BrowserWindow::on_pwd_script_message(WebKitUserContentManager*, JSCValue* v
 }
 
 void BrowserWindow::handle_password_script_message(const std::string& json_payload) {
+    if (incognito_) return;
     auto fields = parse_flat_json_object(json_payload);
     auto get_field = [&](const char* k) -> std::string {
         auto it = fields.find(k);
@@ -2715,6 +2931,29 @@ void BrowserWindow::show_password_manager_popover(GtkWidget* anchor) {
         gtk_box_append(GTK_BOX(root), btn_add);
     }
 
+    // Import / Export Chrome / Firefox / Bitwarden CSV
+    GtkWidget* io_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* btn_imp_csv = gtk_button_new_with_label("📥 导入 CSV");
+    gtk_widget_add_css_class(btn_imp_csv, "zen-chip");
+    gtk_widget_set_hexpand(btn_imp_csv, TRUE);
+    g_signal_connect(btn_imp_csv, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->prompt_import_passwords();
+    }), this);
+
+    GtkWidget* btn_exp_csv = gtk_button_new_with_label("📤 导出 CSV");
+    gtk_widget_add_css_class(btn_exp_csv, "zen-chip");
+    gtk_widget_set_hexpand(btn_exp_csv, TRUE);
+    g_signal_connect(btn_exp_csv, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(b), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->prompt_export_passwords();
+    }), this);
+    gtk_box_append(GTK_BOX(io_row), btn_imp_csv);
+    gtk_box_append(GTK_BOX(io_row), btn_exp_csv);
+    gtk_box_append(GTK_BOX(root), io_row);
+
     // Optional Master Password upgrade (replaces plaintext .vault.key with PBKDF2-SHA256)
     if (!vault_.uses_master_password()) {
         GtkWidget* mp_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -3016,9 +3255,10 @@ void BrowserWindow::sync_toolbar_to_active_tab() {
     if (config_.eco_mode) gtk_widget_add_css_class(btn_eco_top_, "eco-on");
     else gtk_widget_remove_css_class(btn_eco_top_, "eco-on");
 
-    std::string win_title = t->title + " — ZenLite";
+    std::string prefix = incognito_ ? "[无痕] " : "";
+    std::string win_title = prefix + t->title + " — ZenLite";
     if (Tab* st = split_tab()) {
-        win_title = shorten_label(t->title, 26) + " | " + shorten_label(st->title, 26) + " — ZenLite";
+        win_title = prefix + shorten_label(t->title, 26) + " | " + shorten_label(st->title, 26) + " — ZenLite";
     }
     gtk_window_set_title(GTK_WINDOW(window_), win_title.c_str());
 }
@@ -3431,14 +3671,61 @@ void BrowserWindow::show_settings_popover(GtkWidget* anchor) {
         storage_.save_config(config_);
     });
 
-    GtkWidget* btn_new_win = gtk_button_new_with_label("🗔 新建独立窗口 (Ctrl+N)");
+    GtkWidget* win_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* btn_new_win = gtk_button_new_with_label("🗔 新建窗口 (Ctrl+N)");
     gtk_widget_add_css_class(btn_new_win, "zen-chip");
+    gtk_widget_set_hexpand(btn_new_win, TRUE);
     g_signal_connect(btn_new_win, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
         GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
         if (p) gtk_popover_popdown(GTK_POPOVER(p));
-        static_cast<BrowserWindow*>(ud)->launch_new_window();
+        static_cast<BrowserWindow*>(ud)->launch_new_window(false);
     }), this);
-    gtk_box_append(GTK_BOX(root), btn_new_win);
+
+    GtkWidget* btn_inc_win = gtk_button_new_with_label("🕵 无痕 (Ctrl+Shift+N)");
+    gtk_widget_add_css_class(btn_inc_win, "zen-chip");
+    gtk_widget_set_hexpand(btn_inc_win, TRUE);
+    g_signal_connect(btn_inc_win, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->launch_new_window(true);
+    }), this);
+    gtk_box_append(GTK_BOX(win_row), btn_new_win);
+    gtk_box_append(GTK_BOX(win_row), btn_inc_win);
+    gtk_box_append(GTK_BOX(root), win_row);
+
+    // UserScripts (~/.config/zenlite/userscripts/*.js)
+    std::string us_title = "🧩 UserScripts (" + std::to_string(userscripts_.size()) + " 个已加载)";
+    add_title(us_title.c_str());
+    GtkWidget* us_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* btn_us_reload = gtk_button_new_with_label("🔄 重载脚本");
+    gtk_widget_add_css_class(btn_us_reload, "zen-chip");
+    gtk_widget_set_hexpand(btn_us_reload, TRUE);
+    g_signal_connect(btn_us_reload, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->reload_userscripts(true);
+    }), this);
+
+    GtkWidget* btn_us_dir = gtk_button_new_with_label("📂 打开目录");
+    gtk_widget_add_css_class(btn_us_dir, "zen-chip");
+    gtk_widget_set_hexpand(btn_us_dir, TRUE);
+    g_signal_connect(btn_us_dir, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->open_userscripts_folder();
+    }), this);
+    gtk_box_append(GTK_BOX(us_row), btn_us_reload);
+    gtk_box_append(GTK_BOX(us_row), btn_us_dir);
+    gtk_box_append(GTK_BOX(root), us_row);
+
+    GtkWidget* btn_dl_open = gtk_button_new_with_label("📂 打开下载目录 ~/Downloads (Ctrl+J)");
+    gtk_widget_add_css_class(btn_dl_open, "zen-chip");
+    g_signal_connect(btn_dl_open, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->open_downloads_folder();
+    }), this);
+    gtk_box_append(GTK_BOX(root), btn_dl_open);
 
     GtkWidget* btn_clear = gtk_button_new_with_label("🧹 清理磁盘缓存与浏览历史");
     gtk_widget_add_css_class(btn_clear, "zen-chip");
@@ -3524,6 +3811,28 @@ void BrowserWindow::show_bookmarks_popover(GtkWidget* anchor) {
             gtk_box_append(GTK_BOX(root), btn);
         }
     }
+
+    GtkWidget* bm_io_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* btn_bm_imp = gtk_button_new_with_label("📥 导入 HTML");
+    gtk_widget_add_css_class(btn_bm_imp, "zen-chip");
+    gtk_widget_set_hexpand(btn_bm_imp, TRUE);
+    g_signal_connect(btn_bm_imp, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->prompt_import_bookmarks();
+    }), this);
+
+    GtkWidget* btn_bm_exp = gtk_button_new_with_label("📤 导出 HTML");
+    gtk_widget_add_css_class(btn_bm_exp, "zen-chip");
+    gtk_widget_set_hexpand(btn_bm_exp, TRUE);
+    g_signal_connect(btn_bm_exp, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->prompt_export_bookmarks();
+    }), this);
+    gtk_box_append(GTK_BOX(bm_io_row), btn_bm_imp);
+    gtk_box_append(GTK_BOX(bm_io_row), btn_bm_exp);
+    gtk_box_append(GTK_BOX(root), bm_io_row);
 
     gtk_popover_set_child(GTK_POPOVER(pop), root);
     g_signal_connect(pop, "closed", G_CALLBACK(+[](GtkPopover* p, gpointer) {
@@ -3657,7 +3966,19 @@ void BrowserWindow::on_download_started(WebKitNetworkSession*, WebKitDownload* d
             t->has_active_download = true;
         }
     }
+    int dl_id = self->next_download_id_++;
     g_object_set_data(G_OBJECT(download), "zen-dl-tab-id", GINT_TO_POINTER(dl_tab_id));
+    g_object_set_data(G_OBJECT(download), "zen-dl-id", GINT_TO_POINTER(dl_id));
+
+    WebKitURIRequest* req = webkit_download_get_request(download);
+    const char* uri = req ? webkit_uri_request_get_uri(req) : "";
+    DownloadRecord rec;
+    rec.id = dl_id;
+    rec.filename = "下载中...";
+    rec.url = uri ? uri : "";
+    rec.started_at = std::time(nullptr);
+    self->downloads_.insert(self->downloads_.begin(), std::move(rec));
+    if (self->downloads_.size() > 50) self->downloads_.resize(50);
 
     g_signal_connect(download, "decide-destination",
                      G_CALLBACK(&BrowserWindow::on_download_decide_destination), user_data);
@@ -3665,13 +3986,29 @@ void BrowserWindow::on_download_started(WebKitNetworkSession*, WebKitDownload* d
         auto* s = static_cast<BrowserWindow*>(ud);
         int tid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "zen-dl-tab-id"));
         if (Tab* t = s->find_tab(tid)) t->has_active_download = false;
+        int did = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "zen-dl-id"));
+        for (auto& r : s->downloads_) {
+            if (r.id == did) { r.failed = true; break; }
+        }
+        s->show_toast("⚠ 下载失败或已取消");
     }), user_data);
     g_signal_connect(download, "finished", G_CALLBACK(+[](WebKitDownload* d, gpointer ud) {
         auto* s = static_cast<BrowserWindow*>(ud);
         int tid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "zen-dl-tab-id"));
         if (Tab* t = s->find_tab(tid)) t->has_active_download = false;
+        int did = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d), "zen-dl-id"));
         const char* dest = webkit_download_get_destination(d);
         std::string name = dest ? fs::path(dest).filename().string() : "文件";
+        for (auto& r : s->downloads_) {
+            if (r.id == did) {
+                r.finished = true;
+                if (dest) {
+                    r.dest_path = dest;
+                    r.filename = name;
+                }
+                break;
+            }
+        }
         s->show_toast("✓ 下载完成: " + name);
     }), user_data);
 }
@@ -3692,9 +4029,285 @@ gboolean BrowserWindow::on_download_decide_destination(WebKitDownload* download,
         dest = dl_dir / (fs::path(fname).stem().string() + "_" + std::to_string(suffix++) + fs::path(fname).extension().string());
     }
 
+    int did = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "zen-dl-id"));
+    for (auto& r : self->downloads_) {
+        if (r.id == did) {
+            r.filename = dest.filename().string();
+            r.dest_path = dest.string();
+            break;
+        }
+    }
+
     webkit_download_set_destination(download, dest.string().c_str());
     self->show_toast("↓ 开始下载: " + dest.filename().string() + " → ~/Downloads");
     return TRUE;
+}
+
+void BrowserWindow::show_downloads_popover(GtkWidget* anchor) {
+    if (!anchor) return;
+    GtkWidget* pop = gtk_popover_new();
+    gtk_widget_add_css_class(pop, "zen-popover");
+    gtk_widget_set_parent(pop, anchor);
+
+    GtkWidget* root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_size_request(root, 320, -1);
+
+    GtkWidget* hdr = gtk_label_new("📥 最近下载");
+    gtk_widget_add_css_class(hdr, "zen-pop-title");
+    gtk_widget_set_halign(hdr, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(root), hdr);
+
+    if (downloads_.empty()) {
+        GtkWidget* empty = gtk_label_new("本次会话暂无下载记录。\n文件默认保存至 ~/Downloads。");
+        gtk_widget_add_css_class(empty, "zen-pop-desc");
+        gtk_widget_set_halign(empty, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(root), empty);
+    } else {
+        size_t lim = std::min<size_t>(downloads_.size(), 10);
+        for (size_t i = 0; i < lim; ++i) {
+            const auto& d = downloads_[i];
+            GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+            gtk_widget_add_css_class(row, "zen-dl-row");
+
+            GtkWidget* info = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+            gtk_widget_set_hexpand(info, TRUE);
+            GtkWidget* name_lbl = gtk_label_new(shorten_label(d.filename, 30).c_str());
+            gtk_widget_add_css_class(name_lbl, "zen-pwd-origin");
+            gtk_widget_set_halign(name_lbl, GTK_ALIGN_START);
+
+            std::string status = d.failed ? "❌ 失败" : (d.finished ? "✓ 已完成" : "↓ 下载中...");
+            GtkWidget* st_lbl = gtk_label_new(status.c_str());
+            gtk_widget_add_css_class(st_lbl, "zen-dl-status");
+            gtk_widget_set_halign(st_lbl, GTK_ALIGN_START);
+            gtk_box_append(GTK_BOX(info), name_lbl);
+            gtk_box_append(GTK_BOX(info), st_lbl);
+            gtk_box_append(GTK_BOX(row), info);
+
+            if (d.finished && !d.dest_path.empty()) {
+                GtkWidget* btn_open = gtk_button_new_with_label("打开");
+                gtk_widget_add_css_class(btn_open, "zen-chip");
+                auto* path_copy = new std::string(d.dest_path);
+                g_object_set_data_full(G_OBJECT(btn_open), "dl-path", path_copy,
+                                       +[](gpointer p) { delete static_cast<std::string*>(p); });
+                auto on_open_dl = +[](GtkButton* bt, gpointer) {
+                    auto* p = static_cast<std::string*>(g_object_get_data(G_OBJECT(bt), "dl-path"));
+                    GtkWidget* pop_w = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+                    if (pop_w) gtk_popover_popdown(GTK_POPOVER(pop_w));
+                    if (p && !p->empty()) {
+                        char* argv[] = {const_cast<char*>("xdg-open"), const_cast<char*>(p->c_str()), nullptr};
+                        g_spawn_async(nullptr, argv, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr);
+                    }
+                };
+                g_signal_connect(btn_open, "clicked", G_CALLBACK(on_open_dl), nullptr);
+                gtk_box_append(GTK_BOX(row), btn_open);
+            }
+            gtk_box_append(GTK_BOX(root), row);
+        }
+    }
+
+    GtkWidget* foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* btn_dir = gtk_button_new_with_label("📂 打开下载目录");
+    gtk_widget_add_css_class(btn_dir, "zen-chip");
+    gtk_widget_set_hexpand(btn_dir, TRUE);
+    g_signal_connect(btn_dir, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+        GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+        if (p) gtk_popover_popdown(GTK_POPOVER(p));
+        static_cast<BrowserWindow*>(ud)->open_downloads_folder();
+    }), this);
+    gtk_box_append(GTK_BOX(foot), btn_dir);
+
+    if (!downloads_.empty()) {
+        GtkWidget* btn_clr = gtk_button_new_with_label("清空列表");
+        gtk_widget_add_css_class(btn_clr, "zen-chip");
+        g_signal_connect(btn_clr, "clicked", G_CALLBACK(+[](GtkButton* bt, gpointer ud) {
+            GtkWidget* p = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER);
+            if (p) gtk_popover_popdown(GTK_POPOVER(p));
+            static_cast<BrowserWindow*>(ud)->downloads_.clear();
+        }), this);
+        gtk_box_append(GTK_BOX(foot), btn_clr);
+    }
+    gtk_box_append(GTK_BOX(root), foot);
+
+    gtk_popover_set_child(GTK_POPOVER(pop), root);
+    g_signal_connect(pop, "closed", G_CALLBACK(+[](GtkPopover* p, gpointer) {
+        gtk_widget_unparent(GTK_WIDGET(p));
+    }), nullptr);
+    gtk_popover_popup(GTK_POPOVER(pop));
+}
+
+// === Standardized Bookmarks HTML & Passwords CSV Import / Export ===
+
+void BrowserWindow::prompt_import_bookmarks() {
+    GtkFileDialog* dlg = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dlg, "导入书签 (Chrome / Firefox / Edge HTML)");
+    gtk_file_dialog_open(
+        dlg, GTK_WINDOW(window_), cancellable_,
+        +[](GObject* src, GAsyncResult* res, gpointer ud) {
+            std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(ud));
+            GError* err = nullptr;
+            GFile* file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, &err);
+            if (err) { g_error_free(err); return; }
+            if (!file) return;
+            char* path = g_file_get_path(file);
+            g_object_unref(file);
+            if (!path) return;
+            std::string fpath(path);
+            g_free(path);
+            if (!*guard->alive) return;
+
+            std::ifstream in(fpath, std::ios::binary);
+            if (!in.is_open()) {
+                guard->self->show_toast("❌ 无法读取书签文件");
+                return;
+            }
+            std::string html((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            auto imported = import_bookmarks_netscape_html(html);
+            int added = 0;
+            for (const auto& b : imported) {
+                if (!guard->self->storage_.is_bookmarked(guard->self->bookmarks_, b.url)) {
+                    guard->self->bookmarks_.push_back(b);
+                    added++;
+                }
+            }
+            if (added > 0) {
+                guard->self->storage_.save_bookmarks(guard->self->bookmarks_);
+                guard->self->sync_toolbar_to_active_tab();
+            }
+            guard->self->show_toast("★ 已导入 " + std::to_string(added) + " 条新书签（共解析 " +
+                                    std::to_string(imported.size()) + " 条）");
+        },
+        new AsyncCallbackGuard{alive_, this});
+    g_object_unref(dlg);
+}
+
+void BrowserWindow::prompt_export_bookmarks() {
+    GtkFileDialog* dlg = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dlg, "导出书签为标准 HTML");
+    gtk_file_dialog_set_initial_name(dlg, "zenlite_bookmarks.html");
+    gtk_file_dialog_save(
+        dlg, GTK_WINDOW(window_), cancellable_,
+        +[](GObject* src, GAsyncResult* res, gpointer ud) {
+            std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(ud));
+            GError* err = nullptr;
+            GFile* file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, &err);
+            if (err) { g_error_free(err); return; }
+            if (!file) return;
+            char* path = g_file_get_path(file);
+            g_object_unref(file);
+            if (!path) return;
+            std::string fpath(path);
+            g_free(path);
+            if (!*guard->alive) return;
+
+            std::string html = export_bookmarks_netscape_html(guard->self->bookmarks_);
+            std::ofstream out(fpath, std::ios::binary | std::ios::trunc);
+            if (out.is_open()) {
+                out.write(html.data(), static_cast<std::streamsize>(html.size()));
+                out.close();
+                guard->self->show_toast("📤 已导出 " + std::to_string(guard->self->bookmarks_.size()) + " 条书签");
+            } else {
+                guard->self->show_toast("❌ 导出书签写入失败");
+            }
+        },
+        new AsyncCallbackGuard{alive_, this});
+    g_object_unref(dlg);
+}
+
+void BrowserWindow::prompt_import_passwords() {
+    if (vault_.is_locked()) {
+        show_toast("🔒 请先解锁密码保险库再导入 CSV");
+        return;
+    }
+    GtkFileDialog* dlg = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dlg, "导入密码 (Chrome / Edge / Firefox / Bitwarden CSV)");
+    gtk_file_dialog_open(
+        dlg, GTK_WINDOW(window_), cancellable_,
+        +[](GObject* src, GAsyncResult* res, gpointer ud) {
+            std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(ud));
+            GError* err = nullptr;
+            GFile* file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, &err);
+            if (err) { g_error_free(err); return; }
+            if (!file) return;
+            char* path = g_file_get_path(file);
+            g_object_unref(file);
+            if (!path) return;
+            std::string fpath(path);
+            g_free(path);
+            if (!*guard->alive || guard->self->vault_.is_locked()) return;
+
+            std::ifstream in(fpath, std::ios::binary);
+            if (!in.is_open()) {
+                guard->self->show_toast("❌ 无法读取 CSV 文件");
+                return;
+            }
+            std::string csv((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            auto imported = import_passwords_csv(csv);
+            if (!csv.empty()) OPENSSL_cleanse(csv.data(), csv.size());
+
+            int saved = 0;
+            for (auto& c : imported) {
+                if (guard->self->vault_.save_or_update(c.origin, c.username, c.password)) {
+                    saved++;
+                }
+                if (!c.password.empty()) OPENSSL_cleanse(c.password.data(), c.password.size());
+                if (!c.username.empty()) OPENSSL_cleanse(c.username.data(), c.username.size());
+            }
+            guard->self->sync_toolbar_to_active_tab();
+            guard->self->show_toast("🔑 已加密导入 " + std::to_string(saved) + " 组密码");
+        },
+        new AsyncCallbackGuard{alive_, this});
+    g_object_unref(dlg);
+}
+
+void BrowserWindow::prompt_export_passwords() {
+    if (vault_.is_locked()) {
+        show_toast("🔒 请先解锁密码保险库再导出 CSV");
+        return;
+    }
+    GtkFileDialog* dlg = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dlg, "导出密码为明文 CSV（仅限迁移，请妥善保管）");
+    gtk_file_dialog_set_initial_name(dlg, "zenlite_passwords.csv");
+    gtk_file_dialog_save(
+        dlg, GTK_WINDOW(window_), cancellable_,
+        +[](GObject* src, GAsyncResult* res, gpointer ud) {
+            std::unique_ptr<AsyncCallbackGuard> guard(static_cast<AsyncCallbackGuard*>(ud));
+            GError* err = nullptr;
+            GFile* file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, &err);
+            if (err) { g_error_free(err); return; }
+            if (!file) return;
+            char* path = g_file_get_path(file);
+            g_object_unref(file);
+            if (!path) return;
+            std::string fpath(path);
+            g_free(path);
+            if (!*guard->alive || guard->self->vault_.is_locked()) return;
+
+            std::vector<PortableCredential> creds;
+            creds.reserve(guard->self->vault_.all().size());
+            for (const auto& c : guard->self->vault_.all()) {
+                creds.push_back({c.origin, c.username, c.password});
+            }
+            std::string csv = export_passwords_csv(creds);
+            for (auto& c : creds) {
+                if (!c.password.empty()) OPENSSL_cleanse(c.password.data(), c.password.size());
+            }
+
+            // Write with strict 0600 permissions so other users cannot read plaintext CSV
+            int fd = open(fpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            bool ok = false;
+            if (fd >= 0) {
+                fchmod(fd, 0600);
+                ssize_t w = write(fd, csv.data(), csv.size());
+                ok = (w == static_cast<ssize_t>(csv.size()));
+                fsync(fd);
+                close(fd);
+            }
+            if (!csv.empty()) OPENSSL_cleanse(csv.data(), csv.size());
+            guard->self->show_toast(ok ? ("📤 已导出 " + std::to_string(creds.size()) + " 组密码 (权限 0600)")
+                                       : "❌ 导出密码 CSV 失败");
+        },
+        new AsyncCallbackGuard{alive_, this});
+    g_object_unref(dlg);
 }
 
 } // namespace zenlite

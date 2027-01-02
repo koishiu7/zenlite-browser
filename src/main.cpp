@@ -11,12 +11,13 @@ namespace {
 
 struct AppState {
     std::unique_ptr<zenlite::BrowserWindow> window;
+    bool incognito = false;
 };
 
 void on_activate(GtkApplication* app, gpointer user_data) {
     auto* state = static_cast<AppState*>(user_data);
     if (!state->window) {
-        state->window = std::make_unique<zenlite::BrowserWindow>(app);
+        state->window = std::make_unique<zenlite::BrowserWindow>(app, "", state->incognito);
     }
     state->window->present();
 }
@@ -32,7 +33,7 @@ void on_open(GtkApplication* app, GFile** files, gint n_files, const gchar*, gpo
                 g_free(u);
             }
         }
-        state->window = std::make_unique<zenlite::BrowserWindow>(app, first_uri);
+        state->window = std::make_unique<zenlite::BrowserWindow>(app, first_uri, state->incognito);
         for (gint i = 1; i < n_files; ++i) {
             char* u = g_file_get_uri(files[i]);
             if (u) {
@@ -57,6 +58,7 @@ void on_open(GtkApplication* app, GFile** files, gint n_files, const gchar*, gpo
 int main(int argc, char* argv[]) {
     bool gpu_mode = false;
     bool new_instance = false;
+    bool incognito = false;
     std::vector<char*> filtered_argv;
     filtered_argv.reserve(static_cast<size_t>(argc));
     for (int i = 0; i < argc; ++i) {
@@ -65,6 +67,11 @@ int main(int argc, char* argv[]) {
             continue;
         }
         if (i > 0 && std::strcmp(argv[i], "--new-instance") == 0) {
+            new_instance = true;
+            continue;
+        }
+        if (i > 0 && (std::strcmp(argv[i], "--incognito") == 0 || std::strcmp(argv[i], "--private") == 0)) {
+            incognito = true;
             new_instance = true;
             continue;
         }
@@ -97,6 +104,7 @@ int main(int argc, char* argv[]) {
         static_cast<GApplicationFlags>(flags));
 
     AppState state;
+    state.incognito = incognito;
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), &state);
     g_signal_connect(app, "open", G_CALLBACK(on_open), &state);
 

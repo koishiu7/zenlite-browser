@@ -56,9 +56,11 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                               RECT bounds,
                               ICoreWebView2Environment* env,
                               const AdBlockWin& adblock,
+                              const std::vector<UserScriptMeta>& userscripts,
                               bool adblock_enabled,
                               bool eco_mode,
                               bool dark_mode,
+                              bool incognito,
                               bool visible,
                               const TabCallbacks& callbacks) {
     last_bounds_ = bounds;
@@ -86,74 +88,122 @@ void TabHost::attach_and_load(HWND parent_hwnd,
     ComPtr<ICoreWebView2Environment> env_ref(env);
     TabCallbacks cbs = callbacks;
     auto alive = alive_;
+    std::vector<UserScriptMeta> scripts_copy = userscripts;
 
-    env->CreateCoreWebView2Controller(
-        parent_hwnd,
-        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-            [this, alive, env_ref, adblock_enabled, eco_mode, dark_mode, cbs, &adblock](
-                HRESULT hr, ICoreWebView2Controller* ctrl) -> HRESULT {
-                if (!*alive) {
-                    if (ctrl) ctrl->Close();
-                    return S_OK;
+    auto on_ctrl_ready = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+        [this, alive, parent_hwnd, env_ref, adblock_enabled, eco_mode, dark_mode, incognito, cbs,
+         scripts_copy = std::move(scripts_copy), &adblock](
+            HRESULT hr, ICoreWebView2Controller* ctrl) -> HRESULT {
+            if (!*alive) {
+                if (ctrl) ctrl->Close();
+                return S_OK;
+            }
+            creating_ = false;
+            if (FAILED(hr) || !ctrl) {
+                is_loading = false;
+                if (cbs.on_toast) cbs.on_toast("WebView2 创建失败，请检查运行时");
+                if (cbs.on_state_changed) cbs.on_state_changed(id);
+                return S_OK;
+            }
+
+            controller_ = ctrl;
+            controller_->get_CoreWebView2(&webview_);
+            state = TabLifecycleState::Active;
+            last_active_sec = static_cast<int64_t>(std::time(nullptr));
+
+            // Configure low-bloat settings + built-in secure password autosave (disabled in incognito)
+            ComPtr<ICoreWebView2Settings> settings;
+            if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) {
+                settings->put_IsStatusBarEnabled(FALSE);
+                settings->put_AreDefaultContextMenusEnabled(TRUE);
+                settings->put_AreDevToolsEnabled(TRUE);
+                settings->put_IsZoomControlEnabled(TRUE);
+
+                ComPtr<ICoreWebView2Settings4> s4;
+                if (SUCCEEDED(settings.As(&s4))) {
+                    s4->put_IsPasswordAutosaveEnabled(incognito ? FALSE : TRUE);
+                    s4->put_IsGeneralAutofillEnabled(incognito ? FALSE : TRUE);
                 }
-                creating_ = false;
-                if (FAILED(hr) || !ctrl) {
-                    is_loading = false;
-                    if (cbs.on_toast) cbs.on_toast("WebView2 创建失败，请检查运行时");
-                    if (cbs.on_state_changed) cbs.on_state_changed(id);
-                    return S_OK;
+                ComPtr<ICoreWebView2Settings5> s5;
+                if (SUCCEEDED(settings.As(&s5))) {
+                    s5->put_IsPinchZoomEnabled(TRUE);
                 }
+            }
 
-                controller_ = ctrl;
-                controller_->get_CoreWebView2(&webview_);
-                state = TabLifecycleState::Active;
-                last_active_sec = static_cast<int64_t>(std::time(nullptr));
-
-                // Configure low-bloat settings + built-in secure password autosave (M1 default)
-                ComPtr<ICoreWebView2Settings> settings;
-                if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) {
-                    settings->put_IsStatusBarEnabled(FALSE);
-                    settings->put_AreDefaultContextMenusEnabled(TRUE);
-                    settings->put_AreDevToolsEnabled(TRUE);
-                    settings->put_IsZoomControlEnabled(TRUE);
-
-                    ComPtr<ICoreWebView2Settings4> s4;
-                    if (SUCCEEDED(settings.As(&s4))) {
-                        s4->put_IsPasswordAutosaveEnabled(TRUE);
-                        s4->put_IsGeneralAutofillEnabled(TRUE);
-                    }
-                    ComPtr<ICoreWebView2Settings5> s5;
-                    if (SUCCEEDED(settings.As(&s5))) {
-                        s5->put_IsPinchZoomEnabled(TRUE);
-                    }
+            // Match dark/light background before first paint
+            ComPtr<ICoreWebView2Controller2> ctrl2;
+            if (SUCCEEDED(controller_.As(&ctrl2))) {
+                COREWEBVIEW2_COLOR bg = dark_mode ? COREWEBVIEW2_COLOR{255, 14, 16, 23}
+                                                  : COREWEBVIEW2_COLOR{255, 245, 247, 251};
+                ctrl2->put_DefaultBackgroundColor(bg);
+            }
+            ComPtr<ICoreWebView2_13> wv13;
+            if (SUCCEEDED(webview_.As(&wv13))) {
+                ComPtr<ICoreWebView2Profile> prof;
+                if (SUCCEEDED(wv13->get_Profile(&prof)) && prof) {
+                    prof->put_PreferredColorScheme(
+                        dark_mode ? COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+                                  : COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT);
                 }
+            }
 
-                // Match dark/light background before first paint
-                ComPtr<ICoreWebView2Controller2> ctrl2;
-                if (SUCCEEDED(controller_.As(&ctrl2))) {
-                    COREWEBVIEW2_COLOR bg = dark_mode ? COREWEBVIEW2_COLOR{255, 14, 16, 23}
-                                                      : COREWEBVIEW2_COLOR{255, 245, 247, 251};
-                    ctrl2->put_DefaultBackgroundColor(bg);
-                }
-                ComPtr<ICoreWebView2_13> wv13;
-                if (SUCCEEDED(webview_.As(&wv13))) {
-                    ComPtr<ICoreWebView2Profile> prof;
-                    if (SUCCEEDED(wv13->get_Profile(&prof)) && prof) {
-                        prof->put_PreferredColorScheme(
-                            dark_mode ? COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
-                                      : COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT);
-                    }
-                }
+            controller_->put_ZoomFactor(zoom_factor);
+            controller_->put_Bounds(last_bounds_);
+            controller_->put_IsVisible(pending_visible_ ? TRUE : FALSE);
 
-                controller_->put_ZoomFactor(zoom_factor);
-                controller_->put_Bounds(last_bounds_);
-                controller_->put_IsVisible(pending_visible_ ? TRUE : FALSE);
+            // Attach 3-layer AdBlock + lightweight one-shot media script
+            adblock.attach_to_webview(env_ref.Get(), webview_.Get(), adblock_enabled, eco_mode);
 
-                // Attach 3-layer AdBlock + SPA memory-saver script
-                adblock.attach_to_webview(env_ref.Get(), webview_.Get(), adblock_enabled, eco_mode);
+            // Inject lightweight UserScripts from config_dir/userscripts/*.js
+            for (const auto& us : scripts_copy) {
+                std::string wrapped = wrap_userscript_for_webview(us, /*emit_ready_guard=*/true);
+                webview_->AddScriptToExecuteOnDocumentCreated(utf8_to_wide(wrapped).c_str(), nullptr);
+            }
 
-                // Wire core WebView2 events (all guarded by alive_ against post-close callbacks)
-                EventRegistrationToken tok{};
+            // Wire core WebView2 events (all guarded by alive_ against post-close callbacks)
+            EventRegistrationToken tok{};
+
+            // Explicit Permission Request Prompt (Camera / Microphone / Notifications / Geolocation / Clipboard)
+            webview_->add_PermissionRequested(
+                Callback<ICoreWebView2PermissionRequestedEventHandler>(
+                    [alive, parent_hwnd](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                        if (!*alive) return S_OK;
+                        COREWEBVIEW2_PERMISSION_KIND kind{};
+                        args->get_PermissionKind(&kind);
+                        const wchar_t* perm_label = nullptr;
+                        switch (kind) {
+                            case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE:
+                                perm_label = L"麦克风";
+                                break;
+                            case COREWEBVIEW2_PERMISSION_KIND_CAMERA:
+                                perm_label = L"摄像头";
+                                break;
+                            case COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION:
+                                perm_label = L"地理位置";
+                                break;
+                            case COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS:
+                                perm_label = L"发送桌面通知";
+                                break;
+                            case COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ:
+                                perm_label = L"读取剪贴板";
+                                break;
+                            default:
+                                return S_OK; // Let WebView2 handle non-interactive kinds
+                        }
+                        LPWSTR raw_uri = nullptr;
+                        std::wstring site = L"当前网站";
+                        if (SUCCEEDED(args->get_Uri(&raw_uri)) && raw_uri) {
+                            site = raw_uri;
+                            CoTaskMemFree(raw_uri);
+                        }
+                        std::wstring msg = site + L"\n\n请求访问权限：「" + perm_label + L"」\n是否允许？";
+                        int ans = MessageBoxW(parent_hwnd, msg.c_str(), L"ZenLite 站点权限请求",
+                                              MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+                        args->put_State(ans == IDYES ? COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                                                     : COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        return S_OK;
+                    }).Get(),
+                &tok);
 
                 webview_->add_SourceChanged(
                     Callback<ICoreWebView2SourceChangedEventHandler>(
@@ -329,9 +379,11 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                                 // Keep WebView2's built-in lightweight Download Dialog visible (zero extra host RAM)
                                 // so the user gets live progress, cancel, "Open file", and "Show in folder".
                                 has_active_download = true;
-                                std::string final_name = wide_to_utf8(dest.filename().wstring());
+                                std::string dl_name = wide_to_utf8(dest.filename().wstring());
+                                std::string dl_path = wide_to_utf8(dest.wstring());
+                                if (cbs.on_download_event) cbs.on_download_event(dl_name, dl_path, false, false);
                                 if (cbs.on_toast) {
-                                    cbs.on_toast("↓ 开始下载: " + final_name + " → Downloads");
+                                    cbs.on_toast("↓ 开始下载: " + dl_name + " → Downloads");
                                 }
 
                                 ComPtr<ICoreWebView2DownloadOperation> op;
@@ -339,17 +391,19 @@ void TabHost::attach_and_load(HWND parent_hwnd,
                                     EventRegistrationToken dtok{};
                                     op->add_StateChanged(
                                         Callback<ICoreWebView2StateChangedEventHandler>(
-                                            [this, alive, cbs, name = final_name](
+                                            [this, alive, cbs, dl_name, dl_path](
                                                 ICoreWebView2DownloadOperation* dop, IUnknown*) -> HRESULT {
                                                 if (!*alive) return S_OK;
                                                 COREWEBVIEW2_DOWNLOAD_STATE st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
                                                 dop->get_State(&st);
                                                 if (st != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS) {
                                                     has_active_download = false;
-                                                    if (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && cbs.on_toast) {
-                                                        cbs.on_toast("✓ 下载完成: " + name + " (已存至 Downloads)");
+                                                    bool ok = (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED);
+                                                    if (cbs.on_download_event) cbs.on_download_event(dl_name, dl_path, ok, !ok);
+                                                    if (ok && cbs.on_toast) {
+                                                        cbs.on_toast("✓ 下载完成: " + dl_name + " (已存至 Downloads)");
                                                     } else if (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED && cbs.on_toast) {
-                                                        cbs.on_toast("⚠ 下载已中断或取消: " + name);
+                                                        cbs.on_toast("⚠ 下载已中断或取消: " + dl_name);
                                                     }
                                                 }
                                                 return S_OK;
@@ -394,7 +448,20 @@ void TabHost::attach_and_load(HWND parent_hwnd,
 
                 if (cbs.on_state_changed) cbs.on_state_changed(id);
                 return S_OK;
-            }).Get());
+            });
+
+    if (incognito) {
+        ComPtr<ICoreWebView2Environment10> env10;
+        if (SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env10))) && env10) {
+            ComPtr<ICoreWebView2ControllerOptions> opts;
+            if (SUCCEEDED(env10->CreateCoreWebView2ControllerOptions(&opts)) && opts) {
+                opts->put_IsInPrivateModeEnabled(TRUE);
+                env10->CreateCoreWebView2ControllerWithOptions(parent_hwnd, opts.Get(), on_ctrl_ready.Get());
+                return;
+            }
+        }
+    }
+    env->CreateCoreWebView2Controller(parent_hwnd, on_ctrl_ready.Get());
 }
 
 void TabHost::set_bounds(RECT bounds) {
